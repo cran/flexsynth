@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Nested and longitudinal data</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Nested and longitudinal data</h1></div>
+</div>
+<div class="body">
+<h2 id="sec:long-format-natively">Long format, natively</h2>
+<p>Repeated-measures and nested designs are the reason <code>flexsynth</code> works in long
+format. You never pivot to wide: the <code>structure</code> formula declares the hierarchy,
+for example <code>~ id / visit</code> (patients, each with a sequence of visits).</p>
+<p>We simulate a longitudinal cohort. Each patient has a fixed baseline (<code>age</code>,
+<code>sex</code>) and a time-varying systolic blood pressure that drifts over visits — an
+autocorrelated series with an unequal number of visits per patient.</p>
+<pre><code class="language-r">n_pat &lt;- 120
+base &lt;- data.frame(
+  id  = seq_len(n_pat),
+  age = round(rnorm(n_pat, 60, 10)),
+  sex = sample(c(&quot;F&quot;, &quot;M&quot;), n_pat, replace = TRUE)
+)
+n_visits &lt;- 1 + rpois(n_pat, 2)                 # unequal length units
+
+rows &lt;- lapply(seq_len(n_pat), function(i) {
+  k &lt;- n_visits[i]
+  sbp &lt;- numeric(k)
+  sbp[1] &lt;- 0.6 * base$age[i] + rnorm(1, 95, 8)
+  for (t in seq_len(k)[-1]) sbp[t] &lt;- 0.8 * sbp[t - 1] + rnorm(1, 26, 6)
+  data.frame(id = base$id[i], visit = seq_len(k),
+             age = base$age[i], sex = base$sex[i],
+             sbp = round(sbp))
+})
+real &lt;- do.call(rbind, rows)
+head(real, 8)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th align="right">id</th>
+<th align="right">visit</th>
+<th align="right">age</th>
+<th>sex</th>
+<th align="right">sbp</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">1</td>
+<td align="right">54</td>
+<td>M</td>
+<td align="right">133</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">1</td>
+<td align="right">62</td>
+<td>M</td>
+<td align="right">140</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">2</td>
+<td align="right">62</td>
+<td>M</td>
+<td align="right">140</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">1</td>
+<td align="right">52</td>
+<td>F</td>
+<td align="right">119</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">2</td>
+<td align="right">52</td>
+<td>F</td>
+<td align="right">128</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">3</td>
+<td align="right">52</td>
+<td>F</td>
+<td align="right">117</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">4</td>
+<td align="right">52</td>
+<td>F</td>
+<td align="right">116</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">1</td>
+<td align="right">76</td>
+<td>M</td>
+<td align="right">139</td>
+</tr>
+</tbody>
+</table>
+<h2 id="sec:synthesising-the-hierarchy">Synthesising the hierarchy</h2>
+<pre><code class="language-r">res &lt;- synth(real, structure = ~ id / visit, seed = 1)
+res
+</code></pre>
+<pre><code>#&gt; &lt;synth_result&gt;
+#&gt;   track        : A (high-utility; NOT differentially private)
+#&gt;   datasets (m) : 1 
+#&gt;   rows each    : 358  (input: 366 )
+#&gt;   synthesised  : age, sex, sbp 
+#&gt;   unit-level   : age, sex (once per unit)
+#&gt;   carried      : visit 
+#&gt;   method       : cart 
+#&gt; 
+#&gt; Get the data with as.data.frame(x)  
+</code></pre>
+<p>The engine detects that <code>age</code> and <code>sex</code> are constant within a patient
+(<em>subject-invariant</em>) and synthesises them <strong>once per unit</strong>, broadcasting them
+across that unit’s visits, so a synthetic patient stays internally consistent.
+The number of visits per patient is drawn from the learned count distribution,
+and <code>sbp</code> is synthesised with an initial-state model plus a Markov transition
+that conditions on the previous visit — so the within-patient autocorrelation
+survives.</p>
+<pre><code class="language-r">syn &lt;- as.data.frame(res)
+
+# unequal-length units are reproduced, not fixed-width
+table(table(syn$id))
+</code></pre>
+<pre><code>#&gt; 
+#&gt;  1  2  3  4  5  6  7 
+#&gt; 19 34 29 14 19  2  3 
+</code></pre>
+<pre><code class="language-r"># baseline stays constant within each synthetic patient
+all(tapply(syn$age, syn$id, function(a) length(unique(a)) == 1))
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<h2 id="sec:within-unit-temporal-constraints">Within-unit temporal constraints</h2>
+<p><code>rule()</code> with <code>scope = &quot;unit&quot;</code> evaluates a rule per unit, which is how you
+express temporal logic. Suppose visits must be numbered consecutively from 1 and
+<code>sbp</code> must stay in a plausible range on every visit:</p>
+<pre><code class="language-r">res_c &lt;- synth(
+  real, ~ id / visit,
+  constraints = list(
+    rule(sbp &gt;= 60 &amp; sbp &lt;= 260),                       # row scope (default)
+    rule(all(diff(visit) == 1), scope = &quot;unit&quot;)         # consecutive visits
+  ),
+  seed = 1
+)
+syn_c &lt;- as.data.frame(res_c)
+
+# every synthetic unit's visits are 1, 2, 3, ...
+all(tapply(syn_c$visit, syn_c$id,
+           function(v) identical(v, seq_along(v))))
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<p>Units that violate any rule are regenerated (bounded by
+<code>constraint_max_tries</code> in <code>synth_control()</code>), so the nested structure is never
+broken to satisfy a constraint.</p>
+<h2 id="sec:diagnostics">Diagnostics</h2>
+<p>The utility and risk diagnostics work unchanged on long data.</p>
+<pre><code class="language-r">diagnose(real, res, vars = c(&quot;age&quot;, &quot;sex&quot;, &quot;sbp&quot;))
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_diagnostics&gt;
+#&gt;   rows        : real 366  synthetic 358 
+#&gt;   variables   : 3 
+#&gt; 
+#&gt; Univariate fit (smaller = closer):
+#&gt;  variable        type metric distance
+#&gt;       age     numeric     ks   0.1345
+#&gt;       sex categorical    tvd   0.0082
+#&gt;       sbp     numeric     ks   0.0924
+#&gt;   mean distance: 0.0784   worst: age (0.1345)
+#&gt; 
+#&gt; Correlation structure (2 numeric vars):
+#&gt;   Frobenius diff: 0.0555   mean |diff|: 0.0392   max |diff|: 0.0392
+#&gt; 
+#&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
+#&gt;   pMSE: 0.00035   expected: 0.00052   ratio: 0.68 (1 = indistinguishable)
+</code></pre>
+<p>Because visits share a patient, treat the diagnostics as descriptive: the pMSE
+here mixes baseline and time-varying columns rather than modelling the
+dependence explicitly.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

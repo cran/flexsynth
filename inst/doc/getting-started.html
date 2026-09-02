@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Getting started with flexsynth</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Getting started with flexsynth</h1></div>
+</div>
+<div class="body">
+<h2 id="sec:what-flexsynth-does">What flexsynth does</h2>
+<p><code>flexsynth</code> generates new records intended to reproduce selected statistical
+structure from a real dataset. The default <strong>Track A</strong> engine is a
+utility-oriented sequential synthesiser. It may reproduce source values or even
+records, carries <strong>no</strong> formal privacy guarantee, and must not be treated as
+anonymisation. The package’s empirical utility and disclosure-risk diagnostics
+inform a release review; they do not prove that a release is safe. The opt-in
+differentially private <strong>Track B</strong> and the conditions required for its formal
+guarantee are described in <code>vignette(&quot;differential-privacy&quot;)</code>.</p>
+<h2 id="sec:a-first-synthesis">A first synthesis</h2>
+<p>We start with a plain single-table dataset — one row per patient.</p>
+<pre><code class="language-r">n &lt;- 300
+real &lt;- data.frame(
+  id     = seq_len(n),
+  age    = round(rnorm(n, 62, 11)),
+  sex    = sample(c(&quot;F&quot;, &quot;M&quot;), n, replace = TRUE, prob = c(0.45, 0.55)),
+  smoker = sample(c(FALSE, TRUE), n, replace = TRUE, prob = c(0.7, 0.3))
+)
+real$sbp &lt;- round(0.6 * real$age + ifelse(real$smoker, 8, 0) + rnorm(n, 90, 10))
+head(real)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th align="right">id</th>
+<th align="right">age</th>
+<th>sex</th>
+<th>smoker</th>
+<th align="right">sbp</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">55</td>
+<td>F</td>
+<td>TRUE</td>
+<td align="right">128</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">64</td>
+<td>F</td>
+<td>TRUE</td>
+<td align="right">151</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">53</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">127</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">80</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">143</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">66</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">128</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td align="right">53</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">110</td>
+</tr>
+</tbody>
+</table>
+<p><code>synth()</code> takes the data and a <code>structure</code> formula naming the unit identifier.
+Here every row is its own unit, so the structure is just <code>~ id</code>.</p>
+<pre><code class="language-r">res &lt;- synth(real, structure = ~ id, seed = 1)
+res
+</code></pre>
+<pre><code>#&gt; &lt;synth_result&gt;
+#&gt;   track        : A (high-utility; NOT differentially private)
+#&gt;   datasets (m) : 1 
+#&gt;   rows each    : 300  (input: 300 )
+#&gt;   synthesised  : age, sex, smoker, sbp 
+#&gt;   unit-level   : age, sex, smoker, sbp (once per unit)
+#&gt;   method       : cart 
+#&gt; 
+#&gt; Get the data with as.data.frame(x)  
+</code></pre>
+<pre><code class="language-r">syn &lt;- as.data.frame(res)
+head(syn)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th align="right">id</th>
+<th align="right">age</th>
+<th>sex</th>
+<th>smoker</th>
+<th align="right">sbp</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">65.578</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">143.902</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">59.392</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">130.690</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">53.896</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">113.032</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">53.052</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">114.245</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">50.355</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">116.001</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td align="right">72.592</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">139.909</td>
+</tr>
+</tbody>
+</table>
+<p>The unit identifier is regenerated, and every other column is synthesised in
+turn from a model fitted on the real data (the default <code>method = &quot;cart&quot;</code> draws
+from the matching leaf of a regression / classification tree).</p>
+<h2 id="sec:is-the-synthetic-data-any-good-diagnose">Is the synthetic data any good? — <code>diagnose()</code></h2>
+<p><code>diagnose()</code> compares real and synthetic data on four descriptive views:
+per-variable marginals (a Kolmogorov-Smirnov statistic for numeric variables and
+total-variation distance for categorical ones), numeric correlations,
+categorical associations (Cramer’s V), and a <strong>propensity (pMSE)</strong> score. For the
+default main-effects logistic model, a <code>ratio</code> near 1 is its null benchmark;
+larger values indicate greater row-level distinguishability. The score is fitted
+and evaluated in-sample, and repeated rows in longitudinal data are not
+independent evidence, so do not interpret the ratio as a hypothesis test.</p>
+<pre><code class="language-r">analysis_vars &lt;- c(&quot;age&quot;, &quot;sex&quot;, &quot;smoker&quot;, &quot;sbp&quot;)
+d &lt;- diagnose(real, res, vars = analysis_vars)
+d
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_diagnostics&gt;
+#&gt;   rows        : real 300  synthetic 300 
+#&gt;   variables   : 4 
+#&gt; 
+#&gt; Univariate fit (smaller = closer):
+#&gt;  variable        type metric distance
+#&gt;       age     numeric     ks   0.0600
+#&gt;       sex categorical    tvd   0.0500
+#&gt;    smoker     logical    tvd   0.0433
+#&gt;       sbp     numeric     ks   0.0433
+#&gt;   mean distance: 0.0492   worst: age (0.0600)
+#&gt; 
+#&gt; Correlation structure (2 numeric vars):
+#&gt;   Frobenius diff: 0.0618   mean |diff|: 0.0437   max |diff|: 0.0437
+#&gt; 
+#&gt; Categorical association (Cramer's V, 2 vars):
+#&gt;   mean |diff|: 0.0000   max |diff|: 0.0000
+#&gt; 
+#&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
+#&gt;   pMSE: 0.00123   expected: 0.00083   ratio: 1.48 (1 = indistinguishable)
+</code></pre>
+<p>The <code>plot()</code> method overlays each marginal.</p>
+<pre><code class="language-r">plot(d)
+</code></pre>
+<p><img src="data:image/png;base64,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" alt="" /></p>
+<h2 id="sec:how-risky-is-it-disclosure-risk">How risky is it? — <code>disclosure_risk()</code></h2>
+<p>Synthetic data is <strong>not</strong> anonymisation. <code>disclosure_risk()</code> provides four
+empirical checks: replicated uniques; distance to the closest real record (DCR);
+membership inference when a genuine, synthesis-excluded holdout is supplied;
+and Target Correct Attribution Probability (TCAP) when a categorical sensitive
+<code>target</code> is named. Pass genuinely identifying columns as <code>quasi</code>, excluding
+surrogate keys such as the regenerated <code>id</code>. These diagnostics flag potential
+identity, membership, and attribute-disclosure problems; no threshold certifies
+a release as safe.</p>
+<pre><code class="language-r">disclosure_risk(real, res, quasi = c(&quot;age&quot;, &quot;sex&quot;, &quot;smoker&quot;, &quot;sbp&quot;), seed = 1)
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_disclosure&gt;
+#&gt;   rows            : real 300  synthetic 300 
+#&gt;   quasi-identifiers: age, sex, smoker, sbp 
+#&gt; 
+#&gt; Replicated uniques (identity risk):
+#&gt;   real sample-uniques : 282
+#&gt;   reproduced in syn   : 0  (0.00% of uniques, 0.00% of real rows)
+#&gt;   syn rows copying a real row: 0  (0.00% of syn)
+#&gt; 
+#&gt; Distance to closest record (Gower, 0 = exact copy):
+#&gt;   syn-&gt;real  : median 0.0075   5th pct 0.0018   exact copies 0.00%
+#&gt;   real-&gt;real : median 0.0088   (baseline)
+#&gt;   median syn distance is smaller than the real-neighbour baseline
+#&gt;   descriptive only: inspect lower-tail distances and exact copies; this is not a safety guarantee
+#&gt; 
+#&gt; Membership inference: not run (supply `holdout` of non-training records).
+#&gt; 
+#&gt; Attribute disclosure: not run (supply `target` = a sensitive column).
+</code></pre>
+<h2 id="sec:choosing-a-method">Choosing a method</h2>
+<p>Methods live in an extensible registry. Built-ins include <code>sample</code>, <code>cart</code>,
+<code>forest</code> (a bagged CART ensemble), <code>ctree</code> (via <code>partykit</code>), and the parametric
+numeric methods <code>norm</code> and <code>normrank</code>.</p>
+<pre><code class="language-r">list_methods()
+</code></pre>
+<pre><code>#&gt; [1] &quot;cart&quot;     &quot;ctree&quot;    &quot;forest&quot;   &quot;norm&quot;     &quot;normrank&quot; &quot;sample&quot;  
+</code></pre>
+<p>Set one method for all variables, or per variable via <code>synth_control()</code>:</p>
+<pre><code class="language-r">ctrl &lt;- synth_control(method = c(sbp = &quot;norm&quot;, age = &quot;cart&quot;))
+res2 &lt;- synth(real, ~ id, tuning = ctrl, seed = 1)
+</code></pre>
+<p>You can register your own with <code>register_method()</code> — supply a <code>fit()</code> and a
+<code>draw()</code>.</p>
+<h2 id="sec:constraints">Constraints</h2>
+<p><code>rule()</code> declares a logical constraint the synthetic data must satisfy;
+<code>synth()</code> enforces it by rejection sampling at the unit grain.</p>
+<pre><code class="language-r">res3 &lt;- synth(real, ~ id,
+              constraints = rule(sbp &gt;= 80 &amp; sbp &lt;= 220),
+              seed = 1)
+range(as.data.frame(res3)$sbp)
+</code></pre>
+<pre><code>#&gt; [1]  92 171
+</code></pre>
+<h2 id="sec:tuning">Tuning</h2>
+<p><code>synth_control()</code> also exposes <code>smoothing</code> (kernel-smooth numeric draws) and
+<code>predictor_matrix</code> (restrict which variables may predict each target). See
+<code>?synth_control</code>.</p>
+<p>Track A output must never be described as differentially private. Use the
+diagnostics above to decide whether the utility / risk balance is acceptable for
+your release.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

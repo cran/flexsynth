@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Differentially private synthesis (Track B)</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.18.4/dist/katex.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Differentially private synthesis (Track B)</h1></div>
+</div>
+<div class="body">
+<h2 id="sec:two-tracks-one-interface">Two tracks, one interface</h2>
+<p><code>flexsynth</code> has two engines. <strong>Track A</strong> (the default) maximises statistical
+utility and carries <em>no</em> formal privacy guarantee — you judge the residual risk
+with <code>diagnose()</code> and <code>disclosure_risk()</code>. <strong>Track B</strong> trades some utility for a
+mathematically provable guarantee: <strong>differential privacy (DP)</strong>. You opt in by
+passing a <code>dp_control()</code> to the <code>privacy</code> argument of <code>synth()</code>; nothing else
+about the call changes.</p>
+<pre><code class="language-r">dp &lt;- dp_control(epsilon = 1, delta = 1e-6, mechanism = &quot;gaussian&quot;)
+dp
+</code></pre>
+<pre><code>#&gt; &lt;dp_control&gt; differentially private synthesis (Track B)
+#&gt;   epsilon   : 1 
+#&gt;   delta     : 1e-06 
+#&gt;   unit      : person 
+#&gt;   mechanism : gaussian 
+#&gt;   dependence: tree 
+#&gt;   bins      : 12 
+#&gt;   domain    : dp (0.1 of budget for edges) 
+#&gt;   max rows/person: 1 (auto) 
+</code></pre>
+<p>Differential privacy bounds how much <em>any single individual</em> can change the
+output distribution. The guarantee is stated as a pair
+((\epsilon), (\delta)): smaller values mean stronger privacy and more noise.
+The default privacy unit here is <strong>person-level</strong> — the guarantee protects an
+individual across <em>all</em> of their rows, not just a single record.</p>
+<h2 id="sec:a-worked-example">A worked example</h2>
+<p>We use a small <strong>synthetic</strong> cardiac dataset (never real patient data): one row
+per patient, with an age, sex, a smoking flag and a systolic blood pressure that
+depends on both.</p>
+<pre><code class="language-r">n &lt;- 1500
+real &lt;- data.frame(
+  id     = seq_len(n),
+  age    = round(rnorm(n, 62, 11)),
+  sex    = factor(sample(c(&quot;F&quot;, &quot;M&quot;), n, TRUE, prob = c(0.45, 0.55))),
+  smoker = sample(c(FALSE, TRUE), n, TRUE, prob = c(0.7, 0.3))
+)
+real$sbp &lt;- round(0.6 * real$age + ifelse(real$smoker, 8, 0) + rnorm(n, 90, 10))
+head(real)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th align="right">id</th>
+<th align="right">age</th>
+<th>sex</th>
+<th>smoker</th>
+<th align="right">sbp</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">55</td>
+<td>F</td>
+<td>TRUE</td>
+<td align="right">138</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">64</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">132</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">53</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">135</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">80</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">130</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">66</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">114</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td align="right">53</td>
+<td>F</td>
+<td>TRUE</td>
+<td align="right">139</td>
+</tr>
+</tbody>
+</table>
+<h3 id="sec:where-the-bin-edges-come-from">Where the bin edges come from</h3>
+<p>The DP engine works over a <strong>discrete grid</strong>: numeric variables are cut into
+bins. Where those bin edges come from matters, because reading them straight from
+the data (its min and max) can betray an individual’s presence — an outlier’s
+exact value <em>is</em> the maximum. The <code>domain</code> argument controls this, and the
+default keeps the accounting honest without any work on your part:</p>
+<ul>
+<li><code>domain = &quot;dp&quot;</code> (default): numeric variables you name in <code>bounds</code> use those
+public edges for free; any others have their working range <strong>estimated under
+differential privacy</strong> and the cost is folded into the reported
+((\epsilon), (\delta)). Nothing leaks unaccounted.</li>
+<li><code>domain = &quot;public&quot;</code>: every numeric variable <em>must</em> have a public range in
+<code>bounds</code> (an error otherwise); no budget is spent on the domain. Use this when
+you have codebook or physiological limits.</li>
+<li><code>domain = &quot;data&quot;</code>: the old behaviour — edges read from the data with a warning,
+<em>excluded</em> from the accounting. Benchmarking only.</li>
+</ul>
+<p>Categorical columns carry their domain in their type, so pass them as <code>factor</code>
+(or <code>logical</code>) — their levels are public metadata. A bare <code>character</code> column has
+its category set <strong>discovered under differential privacy</strong> by DP set-union under the
+default <code>domain = &quot;dp&quot;</code>: each present category’s count is noised and kept only if it
+clears a threshold that hides any category a single person could have created, and
+rare categories fold into an <code>&quot;(other)&quot;</code> catch-all. The cost comes out of the same
+<code>domain_frac</code> slice as numeric bin-edge estimation. Because a threshold cannot hide a
+lone category’s presence at <code>delta = 0</code>, this needs <code>delta &gt; 0</code> (a pure-(\epsilon)
+release, or <code>domain = &quot;public&quot;</code>, still requires public <code>factor</code> levels).</p>
+<pre><code class="language-r">df_txt &lt;- data.frame(id = seq_len(400),
+                     age = round(rnorm(400, 60, 8)),
+                     site = sample(c(&quot;north&quot;, &quot;south&quot;, &quot;east&quot;, &quot;west&quot;), 400, TRUE),
+                     stringsAsFactors = FALSE)          # site is bare character
+dp_txt &lt;- dp_control(epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+                     bounds = list(age = c(18, 100)))
+synth(df_txt, ~ id, privacy = dp_txt, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.442 zCDP) 
+#&gt;   model     : tree over 2 variables  
+#&gt;   marginals : 3 (measured under composed budget)
+#&gt;   noise     : Gaussian sd 1.843 per cell  
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+#&gt;   categories: DP set-union discovered site (4 kept) (per-op eps 0.6, delta 1e-07)
+</code></pre>
+<p>For a clean, fully data-independent release with <strong>no</strong> budget spent on the
+domain, pass public ranges via <code>bounds</code>:</p>
+<pre><code class="language-r">dp &lt;- dp_control(
+  epsilon    = 2,
+  delta      = 1e-6,
+  mechanism  = &quot;gaussian&quot;,
+  bounds     = list(age = c(18, 100), sbp = c(60, 240))
+)
+res &lt;- synth(real, structure = ~ id, privacy = dp, seed = 1)
+res
+</code></pre>
+<pre><code>#&gt; &lt;synth_result&gt;
+#&gt;   track        : B (differentially private; epsilon = 2, delta = 1e-06, person level)
+#&gt;   datasets (m) : 1 
+#&gt;   rows each    : 1514  (input: 1500 )
+#&gt;   synthesised  : age, sex, smoker, sbp 
+#&gt;   method       : dp-gaussian 
+#&gt; 
+#&gt; Get the data with as.data.frame(x)  
+</code></pre>
+<p>The result is an ordinary <code>synth_result</code>; <code>as.data.frame()</code> gives the synthetic
+table, whose <code>id</code> is a fresh surrogate key.</p>
+<pre><code class="language-r">syn &lt;- as.data.frame(res)
+head(syn)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th align="right">id</th>
+<th align="right">age</th>
+<th>sex</th>
+<th>smoker</th>
+<th align="right">sbp</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">61</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">116</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">61</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">128</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td align="right">95</td>
+<td>F</td>
+<td>TRUE</td>
+<td align="right">152</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">70</td>
+<td>F</td>
+<td>FALSE</td>
+<td align="right">160</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">57</td>
+<td>M</td>
+<td>TRUE</td>
+<td align="right">166</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td align="right">48</td>
+<td>M</td>
+<td>FALSE</td>
+<td align="right">119</td>
+</tr>
+</tbody>
+</table>
+<h3 id="sec:the-privacy-accounting">The privacy accounting</h3>
+<p>Every DP result carries an accounting record describing exactly what was spent
+and how the noise was calibrated. This is the object to keep with a governed
+release.</p>
+<pre><code class="language-r">res$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 2 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.0676 zCDP) 
+#&gt;   model     : tree over 4 variables  
+#&gt;   marginals : 10 (measured under composed budget)
+#&gt;   noise     : Gaussian sd 8.602 per cell  
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>The engine measures a set of low-order marginals under a single, composed budget:
+one-way marginals for every variable and (with the default
+<code>dependence = &quot;tree&quot;</code>) the pairwise marginals needed to learn a Chow-Liu
+dependency tree. The number of marginals, the per-cell noise scale, and — for the
+Gaussian mechanism — the zero-concentrated-DP (\rho) are all reported.</p>
+<h3 id="sec:or-let-the-engine-estimate-them-privately">Or let the engine estimate them privately</h3>
+<p>If you have no public ranges, the default <code>domain = &quot;dp&quot;</code> estimates each numeric
+variable’s working range under DP — a clamp-free exponential-mechanism quantile
+at each end — and charges it to the budget (a small slice, <code>domain_frac</code>, default
+10%). No warning, and the reported ((\epsilon), (\delta)) is exact:</p>
+<pre><code class="language-r">dp_auto &lt;- dp_control(epsilon = 2, delta = 1e-6, mechanism = &quot;gaussian&quot;)
+res_auto &lt;- synth(real, structure = ~ id, privacy = dp_auto, seed = 1)
+res_auto$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 2 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.0676 zCDP) 
+#&gt;   model     : tree over 4 variables  
+#&gt;   marginals : 10 (measured under composed budget)
+#&gt;   noise     : Gaussian sd 9.067 per cell  
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp - estimated under DP for age, sbp (0.1 of budget) 
+</code></pre>
+<p>The accounting names the variables whose edges were estimated and the fraction of
+budget it took. The remaining budget pays for the marginals, exactly as before.</p>
+<h2 id="sec:choices-that-matter">Choices that matter</h2>
+<p><strong>Mechanism.</strong> <code>&quot;laplace&quot;</code> gives <em>pure</em> (\epsilon)-DP (set <code>delta = 0</code>);
+<code>&quot;gaussian&quot;</code> gives approximate ((\epsilon), (\delta))-DP with tighter
+composition when many marginals are measured (it needs <code>delta &gt; 0</code>).</p>
+<p><strong>Dependence.</strong> <code>&quot;tree&quot;</code> (default) keeps first- and second-order structure by
+fitting a Chow-Liu tree over the noisy pairwise marginals — no extra budget,
+because the same measurements are reused for structure and parameters.
+<code>&quot;independent&quot;</code> measures only one-way marginals: fewer queries, so less noise per
+query, but cross-variable correlations are lost. The real <code>age</code>/<code>sbp</code>
+correlation here is about <code>r round(cor(real$age, real$sbp), 2)</code>. Under DP the tree
+recovers a substantial part of it while the independent model necessarily drives
+it to zero:</p>
+<pre><code class="language-r">b &lt;- list(age = c(18, 100), sbp = c(60, 240))
+dp_tree  &lt;- dp_control(epsilon = 6, mechanism = &quot;laplace&quot;, dependence = &quot;tree&quot;,
+                       bins = 8, bounds = b)
+dp_indep &lt;- dp_control(epsilon = 6, mechanism = &quot;laplace&quot;, dependence = &quot;independent&quot;,
+                       bins = 8, bounds = b)
+s_tree  &lt;- as.data.frame(synth(real, ~ id, privacy = dp_tree,  seed = 1))
+s_indep &lt;- as.data.frame(synth(real, ~ id, privacy = dp_indep, seed = 1))
+c(real  = cor(real$age, real$sbp),
+  tree  = cor(s_tree$age,  s_tree$sbp),
+  indep = cor(s_indep$age, s_indep$sbp))
+</code></pre>
+<pre><code>#&gt;        real        tree       indep 
+#&gt; 0.541373105 0.268146206 0.006322181 
+</code></pre>
+<p>Two things are visible in that vector: the tree keeps a clear positive
+association (never the full strength — DP noise attenuates it), and the
+independent model has no correlation at all by construction. The gap between the
+tree and the real value is the honest price of the guarantee; a larger <code>epsilon</code>
+or a coarser <code>bins</code> narrows it.</p>
+<p><strong>Budget-efficient structure learning.</strong> With <code>dependence = &quot;tree&quot;</code> the default
+fitter measures <em>every</em> pairwise marginal at full fidelity, then keeps only the
+(d-1) that end up in the Chow-Liu tree — so budget was spent measuring pairs the
+model discards. <code>structure_frac</code> splits the work instead: a small fraction of the
+marginal budget buys a deliberately rough all-pairs scan used <em>only</em> to pick the
+tree, and the rest is concentrated on re-measuring just the chosen edges. Because
+structure <em>selection</em> tolerates noise far better than the conditional <em>parameters</em>
+do, this sharpens the surviving edges — increasingly so as the number of variables
+grows (with only a handful it is roughly break-even, and it is inert below three).
+Both passes are reported and compose into the <em>same</em> exact budget — the cheap scan
+and the concentrated re-measurement are two sequential releases whose
+pure-(\epsilon) adds (or, for Gaussian, whose zCDP (\rho) adds):</p>
+<pre><code class="language-r">dp_eff &lt;- dp_control(epsilon = 6, mechanism = &quot;laplace&quot;, dependence = &quot;tree&quot;,
+                     bins = 8, bounds = b, structure_frac = 0.25)
+synth(real, ~ id, privacy = dp_eff, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , pure eps )-DP, person level
+#&gt;   mechanism : laplace  
+#&gt;   model     : tree over 4 variables  
+#&gt;   marginals : 13 (6 pairwise scans + 7 parameter marginals, composed budget)
+#&gt;   noise     : Laplace scale 1.556 per cell (parameters) 
+#&gt;   structure : budget-efficient, 0.25 of budget selects the tree; scan Laplace scale 4 per cell
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>The accounting line splits into the pairwise scans and the parameter marginals,
+and the per-cell noise is reported separately for each — the scan is noisier (it
+only has to rank dependencies), the parameters sharper.</p>
+<p><strong>Adaptive marginal selection (AIM-style).</strong> <code>structure_frac</code> still measures a
+<em>fixed</em> menu of marginals (all pairs) and then discards most; it also cannot
+escape the tree — every dependency is squeezed onto (d-1) edges. <code>select = &quot;adaptive&quot;</code> takes the next step: after the one-way marginals it grows the model
+one marginal at a time, each round using the <strong>exponential mechanism</strong> to
+privately pick the marginal the model-so-far fits worst, then measuring that one.
+Selection spends budget too (it reads the true data to score candidates), so it
+and the measurements compose into the <em>same</em> exact ((\epsilon, \delta));
+<code>select_frac</code> sets the split, and the round count is fixed in advance so the
+accounting stays data-independent.</p>
+<p>The real payoff is <code>treewidth</code>. At <code>treewidth = 1</code> the selected marginals form a
+spanning tree (the same <em>model class</em> as <code>dependence = &quot;tree&quot;</code>, just chosen
+adaptively). At <code>treewidth = 2</code> they form <strong>triangles</strong>, so the model can hold a
+genuine three-way interaction — the kind where a variable depends on a <em>pair</em> of
+others while looking independent of each one alone, which no tree (and so no
+amount of <code>structure_frac</code>) can represent:</p>
+<pre><code class="language-r">dp_aim &lt;- dp_control(epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+                     select = &quot;adaptive&quot;, treewidth = 2,
+                     bounds = list(age = c(18, 100), sbp = c(60, 240)))
+synth(real, ~ id, privacy = dp_aim, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.54 zCDP) 
+#&gt;   model     : adaptive junction tree (treewidth 2) over 4 variables  
+#&gt;   marginals : 6 (4 one-way + 2 adaptively selected cliques, composed budget)
+#&gt;   noise     : Gaussian sd 2.723 per cell  
+#&gt;   selection : adaptive (AIM-style), 0.25 of budget over 2 exponential-mechanism round(s); per-round eps 0.3673 
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>The accounting names the model an <em>adaptive junction tree</em> of the chosen
+treewidth, splits the histogram count into one-ways plus adaptively selected
+cliques, and reports the selection slice (how much budget, over how many
+exponential-mechanism rounds) separately from the measurement noise. <code>treewidth = 3</code> goes one level further, to four-way cliques that hold interactions no <em>three</em>-way
+marginal can see (a 3-bit parity is the textbook case); the cost is cell
+sparsity, and the control warns when a clique’s cell count grows large enough for
+the per-cell noise to dominate. Adaptive selection is <strong>flat-table only</strong> for now
+— it is refused on a longitudinal or linked release.</p>
+<p><strong>Budget annealing (<code>anneal = TRUE</code>).</strong> By default the adaptive selector runs a
+<em>fixed</em> <code>d - treewidth</code> rounds with a uniform per-round budget. <code>anneal = TRUE</code>
+makes the schedule <strong>data-adaptive</strong>, in the spirit of AIM: the one-way marginals
+take a fair fixed share, then each clique round starts at a small quantum (large
+noise) and the budget <strong>doubles</strong> whenever a round’s measured signal fails to beat
+its noise floor. Once the mandatory spanning cliques are in place — so every
+variable is still covered and the sampler needs no PGM inference — any surplus
+budget is spent on extra rounds that re-measure the worst-fit clique, combined by
+inverse-variance weighting so the privacy cost adds exactly. The final round
+absorbs the exact remainder, so the release is still precisely ((\epsilon,
+\delta)), now over a <em>variable</em> number of rounds that the data chooses:</p>
+<pre><code class="language-r">dp_anneal &lt;- dp_control(epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+                        select = &quot;adaptive&quot;, treewidth = 2, anneal = TRUE,
+                        bounds = list(age = c(18, 100), sbp = c(60, 240)))
+synth(real, ~ id, privacy = dp_anneal, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.54 zCDP) 
+#&gt;   model     : adaptive junction tree (treewidth 2) over 4 variables  
+#&gt;   marginals : 8 (4 one-way + 2 spanning + 2 refinement clique(s), composed budget)
+#&gt;   noise     : Gaussian sd 2.723 - 3.851 per cell (annealed range)
+#&gt;   selection : annealed (AIM-style), 0.25 of budget; 4 round(s) = 2 spanning + 2 refinement; sigma halved 0x 
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>The accounting now reports the realised schedule — total rounds split into
+spanning and refinement, how many times the budget doubled, and the annealed noise
+range. Because the model stays a spanning junction tree (no PGM inference),
+refinement can only sharpen the cliques it already measured, not add loopy
+marginals; annealing helps most when there are few variables and the fixed
+schedule would otherwise leave budget unspent.</p>
+<p><strong>PrivBayes networks (<code>degree = k</code>).</strong> A Chow-Liu tree is a degree-1 Bayesian
+network: every variable conditions on one parent. <code>dp_control(dependence = &quot;tree&quot;, degree = k)</code> opts into <strong>GreedyBayes</strong> — a degree-<code>k</code> network in which each
+variable may condition on up to <code>k</code> of the already-generated variables, its parent
+set chosen greedily with the exponential mechanism (scored by the parents-to-node
+association, so internally-correlated parents are not preferred over the parents a
+node truly depends on). Unlike the adaptive junction tree — whose parents must lie
+inside one existing clique — a degree-<code>k</code> network can give a node <em>any</em> <code>k</code>
+predecessors, so it captures a variable that depends on two otherwise-unrelated
+parents (a v-structure) that a tree cannot represent at any budget:</p>
+<pre><code class="language-r">dp_bayes &lt;- dp_control(epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+                       dependence = &quot;tree&quot;, degree = 2,
+                       bounds = list(age = c(18, 100), sbp = c(60, 240)))
+synth(real, ~ id, privacy = dp_bayes, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.54 zCDP) 
+#&gt;   model     : degree 2 Bayesian network (GreedyBayes) over 4 variables  
+#&gt;   marginals : 7 (4 one-way + 3 family joints, composed budget)
+#&gt;   noise     : Gaussian sd 2.941 per cell  
+#&gt;   selection : GreedyBayes, 0.25 of budget over 3 exponential-mechanism round(s); per-round eps 0.2999 
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>It measures the <code>d</code> one-way marginals plus one <code>(parents, node)</code> family joint per
+non-root node (<code>2d - 1</code> marginals) and spends a <code>select_frac</code> slice on the <code>d - 1</code>
+greedy picks; every slice composes into the same exact ((\epsilon, \delta)). The
+network is forward-sampled ancestrally, so like the tree it needs no PGM inference.
+<code>degree</code> is capped to <code>d - 1</code>, and — being a distinct structure search — it is an
+alternative to <code>structure_frac</code> and to <code>select = &quot;adaptive&quot;</code> (setting either
+alongside <code>degree &gt; 1</code> is an error). Raising <code>degree</code> makes each family a
+<code>(degree + 1)</code>-way histogram, so the same cell-count caution as a high <code>treewidth</code>
+applies.</p>
+<p><strong>Private-PGM inference (<code>estimator = &quot;pgm&quot;</code>).</strong> Every model above is <em>PGM-free</em>:
+it uses each measured marginal <strong>locally</strong> — the tree takes the root’s one-way and
+each edge’s raw noisy 2-way as (P(\text{child}\mid\text{parent})), the adaptive
+junction tree each clique’s own array — so the other one-way marginals, and the
+fact that overlapping noisy marginals disagree (each measured independently under
+noise), are thrown away. <code>dp_control(estimator = &quot;pgm&quot;)</code> adds the reconciliation
+they omit, following McKenna et al.’s Private-PGM / MST: the <em>whole</em> measured set is
+reconciled into the single graphical-model distribution that best fits all of it at
+once (least squares), by belief propagation on a junction tree of the measured
+cliques plus entropic mirror descent, and the model is sampled from that. Because a
+tree (or the adaptive junction tree) has bounded treewidth, the inference is exact
+and cheap.</p>
+<pre><code class="language-r">dp_pgm &lt;- dp_control(epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+                     dependence = &quot;tree&quot;, estimator = &quot;pgm&quot;,
+                     bounds = list(age = c(18, 100), sbp = c(60, 240)))
+synth(real, ~ id, privacy = dp_pgm, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.54 zCDP) 
+#&gt;   model     : tree over 4 variables  
+#&gt;   marginals : 10 (measured under composed budget)
+#&gt;   noise     : Gaussian sd 3.044 per cell  
+#&gt;   estimator : Private-PGM reconciliation of the measured marginals
+#&gt;               (belief propagation + mirror descent; post-processing, no extra budget)
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>Crucially, reconciliation is <strong>pure post-processing</strong> of the already-privatised
+marginals, so it spends <strong>no extra budget</strong> — the ((\epsilon, \delta)) is
+identical to the same release with the default <code>estimator = &quot;local&quot;</code>; only the
+fitted model changes. It denoises (overlapping marginals are made mutually
+consistent) and lets the otherwise-discarded one-way marginals constrain the model,
+usually sharpening both the marginals and the conditionals at the same budget. It is
+available for the flat <code>dependence = &quot;tree&quot;</code> release and for <code>select = &quot;adaptive&quot;</code>,
+and is an alternative to <code>structure_frac</code>, to <code>degree &gt; 1</code>, and to <code>anneal = TRUE</code>.</p>
+<p><strong>Full AIM (<code>select = &quot;aim&quot;</code>).</strong> The adaptive selector above is deliberately
+constrained: every new clique attaches to an existing one and covers a fresh
+variable, so the measured cliques always form a junction tree and the model is
+forward-sampled with no inference. The price is that it can never measure a marginal
+between two variables that are <em>both already in the model</em> — so it cannot represent
+a <strong>loop</strong> of pairwise dependence (a cycle (A!-!B!-!C!-!A)), which no
+tree-shaped junction structure holds at any budget. <code>select = &quot;aim&quot;</code> removes that
+constraint on <em>selection</em>: the exponential mechanism may pick any pair, loops
+included. A loopy measured set has no forward sampler, so Private-PGM inference stops
+being optional and becomes the estimator — the whole set (the one-ways plus the
+selected pairs) is reconciled over a <strong>triangulated</strong> junction tree and sampled from
+that.</p>
+<pre><code class="language-r">dp_aim &lt;- dp_control(epsilon = 8, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+                     select = &quot;aim&quot;, treewidth = 2,
+                     bounds = list(age = c(18, 100), sbp = c(60, 240)))
+synth(real, ~ id, privacy = dp_aim, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 8 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.91 zCDP) 
+#&gt;   model     : Full AIM graphical model (treewidth 2, Private-PGM) over 4 variables  
+#&gt;   marginals : 10 (4 one-way + 6 adaptively selected pairs, loopy, composed budget)
+#&gt;   noise     : Gaussian sd 2.707 per cell  
+#&gt;   selection : Full AIM (loopy marginals), 0.25 of budget over 6 exponential-mechanism round(s); per-round eps 0.2753 
+#&gt;   estimator : Private-PGM reconciliation over the triangulated model
+#&gt;               (belief propagation + mirror descent; post-processing, no extra budget)
+#&gt;   scoring   : model-projection (candidates scored against the reconciled model; post-processing, default)
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>It runs a data-independent (\min!\big(\binom{d}{2},, \text{treewidth}\times(d-1)\big))
+selection rounds, each rejecting any new pair whose triangulated clique would exceed
+<code>treewidth + 1</code> (so the model’s treewidth — and hence the inference cost — stays
+bounded); at <code>treewidth = 1</code> no loop can close, so it reduces to an
+adaptively-selected tree. Selection and measurement compose to the same exact
+((\epsilon, \delta)), the reconciliation is budget-neutral, and it is flat-table
+only. Use it when you suspect cyclic or higher-order dependence that a single tree
+cannot hold; keep <code>treewidth</code> small, since each clique is a <code>bins^(treewidth+1)</code>
+histogram.</p>
+<p>Adding <code>anneal = TRUE</code> swaps the fixed round count for the same data-adaptive
+(\sigma)-halving schedule the adaptive selector offers: a baseline of
+treewidth-capped new loopy pairs is selected first, then any surplus budget
+re-measures the worst-fit already-measured pair (inverse-variance combined), with the
+per-round budget doubling whenever a measurement fails its noise floor. The annealed
+set is still triangulated and reconciled with Private-PGM, and the total spend is
+exactly the same ((\epsilon, \delta)) over a variable number of rounds — the
+<code>privacy</code> record reports the realised schedule.</p>
+<pre><code class="language-r">dp_aim_anneal &lt;- dp_control(epsilon = 8, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+                            select = &quot;aim&quot;, treewidth = 2, anneal = TRUE,
+                            bounds = list(age = c(18, 100), sbp = c(60, 240)))
+synth(real, ~ id, privacy = dp_aim_anneal, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 8 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.91 zCDP) 
+#&gt;   model     : Full AIM graphical model (treewidth 2, Private-PGM) over 4 variables  
+#&gt;   marginals : 15 (4 one-way + 5 loopy + 6 refinement pair(s), composed budget)
+#&gt;   noise     : Gaussian sd 2.707 - 3.828 per cell (annealed range)
+#&gt;   selection : annealed Full AIM (loopy marginals), 0.25 of budget; 11 round(s) = 5 loopy + 6 refinement; sigma halved 1x 
+#&gt;   estimator : Private-PGM reconciliation over the triangulated model
+#&gt;               (belief propagation + mirror descent; post-processing, no extra budget)
+#&gt;   scoring   : model-projection (candidates scored against the reconciled model; post-processing, default)
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p><strong>Model-projection scoring (the default).</strong> By default Full AIM uses AIM’s actual
+quality function: each candidate pair is scored against the <strong>current reconciled
+model’s own marginal</strong> over that pair, so a loopy pair the model already explains —
+through the marginals measured so far — no longer looks surprising, and the budget is
+steered to the genuinely worst-fit interaction. That reference is read from the
+already-privatised marginals (reconciled each round and projected onto the candidate,
+which for a not-yet-measured pair crosses cliques of the junction tree), so it is pure
+post-processing: the exponential mechanism’s sensitivity and the exact
+((\epsilon, \delta)) are unchanged — only which marginals get selected changes. It
+composes with <code>anneal = TRUE</code> and costs a reconciliation per selection round. The
+cheaper one-way-product reference is still available as <code>scoring = &quot;independence&quot;</code>.</p>
+<pre><code class="language-r"># The default (scoring = &quot;model&quot;) is shown above; this opts back to the cheaper
+# one-way-product reference.
+dp_aim_indep &lt;- dp_control(epsilon = 8, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+                           select = &quot;aim&quot;, treewidth = 2, scoring = &quot;independence&quot;,
+                           bounds = list(age = c(18, 100), sbp = c(60, 240)))
+synth(real, ~ id, privacy = dp_aim_indep, seed = 1)$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 8 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.91 zCDP) 
+#&gt;   model     : Full AIM graphical model (treewidth 2, Private-PGM) over 4 variables  
+#&gt;   marginals : 10 (4 one-way + 6 adaptively selected pairs, loopy, composed budget)
+#&gt;   noise     : Gaussian sd 2.707 per cell  
+#&gt;   selection : Full AIM (loopy marginals), 0.25 of budget over 6 exponential-mechanism round(s); per-round eps 0.2753 
+#&gt;   estimator : Private-PGM reconciliation over the triangulated model
+#&gt;               (belief propagation + mirror descent; post-processing, no extra budget)
+#&gt;   scoring   : independence (one-way product; model-projection disabled)
+#&gt;   row cap   : 1 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p><strong>Contribution bound.</strong> At <code>unit = &quot;person&quot;</code> each person may contribute at most
+<code>max_rows_per_person</code> rows (default <code>1</code>, appropriate for one-row-per-person
+tables). If a person legitimately has several rows, set this from public domain
+knowledge; rows beyond the cap are subsampled away before any budget is spent, so
+the guarantee holds by construction.</p>
+<p><strong>More budget, more fidelity.</strong> Larger <code>epsilon</code> means less noise. The synthetic
+marginals converge to the real ones as (\epsilon) grows:</p>
+<pre><code class="language-r">for (e in c(0.5, 2, 8)) {
+  d &lt;- dp_control(epsilon = e, mechanism = &quot;laplace&quot;,
+                  dependence = &quot;independent&quot;,
+                  bounds = list(age = c(18, 100), sbp = c(60, 240)))
+  s &lt;- as.data.frame(synth(real, ~ id, privacy = d, seed = 1))
+  cat(sprintf(&quot;epsilon = %-3g  mean(sbp): real %.1f  syn %.1f\n&quot;,
+              e, mean(real$sbp), mean(s$sbp)))
+}
+</code></pre>
+<pre><code>#&gt; epsilon = 0.5  mean(sbp): real 129.7  syn 129.3
+#&gt; epsilon = 2    mean(sbp): real 129.7  syn 130.1
+#&gt; epsilon = 8    mean(sbp): real 129.7  syn 130.4
+</code></pre>
+<h2 id="sec:longitudinal-releases-a-dp-markov-model">Longitudinal releases: a DP Markov model</h2>
+<p>If the <code>structure</code> declares a nesting index (<code>~ id / visit</code>), Track B preserves
+within-unit temporal structure with a first-order Markov model — the private
+analogue of Track A’s initial-state + lag-1 transition model. Three things are
+measured under one composed budget: a <strong>length histogram</strong> (how many rows a
+person contributes), the <strong>initial-state marginals</strong> (the <code>t = 1</code> row, one- and
+two-way as before), and a <strong>transition matrix</strong> (P(v_t \mid v_{t-1})) for each
+variable. Generation draws a length, an initial row, then steps each variable’s
+transition matrix, so autocorrelation across visits is retained.</p>
+<p>Because a person now contributes a whole trajectory, you must set
+<code>max_rows_per_person</code> to the public maximum number of visits — this bounds each
+person’s effect on the transition histograms (a length-(\le c) trajectory has
+at most (c - 1) consecutive pairs). The budget still composes to exactly
+((\epsilon), (\delta)); the accounting reports the split.</p>
+<pre><code class="language-r">long &lt;- do.call(rbind, lapply(1:400, function(i) {
+  nv &lt;- sample(2:4, 1); s &lt;- numeric(nv); s[1] &lt;- rnorm(1, 130, 12)
+  for (t in seq_len(nv)[-1]) s[t] &lt;- 0.85 * s[t - 1] + 0.15 * 130 + rnorm(1, 0, 5)
+  data.frame(id = i, visit = seq_len(nv), sbp = round(s),
+             sex = sample(c(&quot;F&quot;, &quot;M&quot;), 1))
+}))
+long$sex &lt;- factor(long$sex)
+
+dp_long &lt;- dp_control(epsilon = 8, mechanism = &quot;laplace&quot;,
+                      max_rows_per_person = 4, bounds = list(sbp = c(60, 240)))
+res_long &lt;- synth(long, structure = ~ id / visit, privacy = dp_long, seed = 1)
+res_long$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 8 , pure eps )-DP, person level
+#&gt;   mechanism : laplace  
+#&gt;   model     : tree over 2 variables (DP Markov: initial-state + transitions) 
+#&gt;   histograms: 6 (1 length + 3 initial + 2 transition, composed budget)
+#&gt;   noise     : Laplace scale 1.25 per cell  
+#&gt;   row cap   : 4 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>The synthetic <code>visit</code> index is regenerated as the within-person position, and a
+lag-1 correlation like the real one survives the noise (DP attenuates it):</p>
+<pre><code class="language-r">lag1 &lt;- function(d) {
+  d &lt;- d[order(d$id, d$visit), ]
+  prev &lt;- ave(d$sbp, d$id, FUN = function(x) c(NA, head(x, -1)))
+  ok &lt;- !is.na(prev); cor(prev[ok], d$sbp[ok])
+}
+syn_long &lt;- as.data.frame(res_long)
+c(real = lag1(long), synthetic = lag1(syn_long))
+</code></pre>
+<pre><code>#&gt;      real synthetic 
+#&gt; 0.8922741 0.3424675 
+</code></pre>
+<h3 id="sec:baseline-columns-held-exactly-constant">Baseline columns held exactly constant</h3>
+<p>By default every non-index column is treated as time-varying, so a genuinely
+subject-invariant covariate (here <code>sex</code>) is stepped through its own transition
+matrix and can drift between a synthetic person’s visits. If you know a column is
+constant within a person — public schema knowledge, not something read from the
+data — name it in <code>baseline</code>. It is then modelled <strong>once</strong> in the initial-state
+model (keeping its distribution and its correlation with the first visit) and
+broadcast unchanged to every row, so it is exactly constant within each synthetic
+unit. Because a baseline column needs no transition histogram, declaring it also
+<em>removes</em> that histogram from the release, so the remaining measurements are
+sharper at the same ((\epsilon), (\delta)):</p>
+<pre><code class="language-r">res_base &lt;- synth(long, structure = ~ id / visit,
+                  privacy = dp_control(epsilon = 8, mechanism = &quot;laplace&quot;,
+                                       max_rows_per_person = 4,
+                                       bounds = list(sbp = c(60, 240)),
+                                       baseline = &quot;sex&quot;),
+                  seed = 1)
+
+# every synthetic person now has a single sex across their visits
+syn_base &lt;- as.data.frame(res_base)
+max(tapply(syn_base$sex, syn_base$id, function(s) length(unique(s))))
+</code></pre>
+<pre><code>#&gt; [1] 1
+</code></pre>
+<pre><code class="language-r">res_base$privacy   # one fewer transition histogram than the release above
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 8 , pure eps )-DP, person level
+#&gt;   mechanism : laplace  
+#&gt;   model     : tree over 2 variables (DP Markov: initial-state + transitions) 
+#&gt;   histograms: 5 (1 length + 3 initial + 1 transition, composed budget)
+#&gt;   baseline  : held constant within unit: sex 
+#&gt;   noise     : Laplace scale 0.875 per cell  
+#&gt;   row cap   : 4 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<h3 id="sec:higher-order-and-cross-variable-transitions">Higher-order and cross-variable transitions</h3>
+<p>The default transition model is first-order and per-variable: each variable’s next
+value depends only on its <em>own</em> previous value. Two knobs deepen it. <code>transition_order = k</code> conditions on a variable’s own last <code>k</code> values (momentum), and <code>transition_cross = m</code> additionally conditions on the lag-1 values of its <code>m</code> most strongly associated
+companions — so cross-variable coupling is re-measured at every step, not just carried
+at <code>t = 1</code> by the initial-state tree. Companions are picked from the pairwise marginals
+the tree already measures, so cross-conditioning spends <strong>no</strong> extra budget (a
+transition tuple still lands in exactly one cell); a higher order actually <em>lowers</em> the
+transition sensitivity to <code>cap - order</code>, since a person then contributes fewer, deeper
+tuples. The order must therefore be at most <code>max_rows_per_person - 1</code>, and
+<code>transition_cross &gt; 0</code> needs the tree model.</p>
+<pre><code class="language-r">res_ho &lt;- synth(long, structure = ~ id / visit,
+                privacy = dp_control(epsilon = 8, mechanism = &quot;laplace&quot;,
+                                     dependence = &quot;tree&quot;, max_rows_per_person = 4,
+                                     bounds = list(sbp = c(60, 240)),
+                                     baseline = &quot;sex&quot;,
+                                     transition_order = 2, transition_cross = 1),
+                seed = 1)
+res_ho$privacy   # note: transitions order 2 + 1 cross-parent, same (eps, delta)
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 8 , pure eps )-DP, person level
+#&gt;   mechanism : laplace  
+#&gt;   model     : tree over 2 variables (DP Markov: initial-state + transitions) 
+#&gt;   histograms: 5 (1 length + 3 initial + 1 transition, composed budget)
+#&gt;   baseline  : held constant within unit: sex 
+#&gt;   transitions: order 2 + 1 cross-parent(s) (sensitivity cap - order)
+#&gt;                cross-parents: sbp ~ sex 
+#&gt;   noise     : Laplace scale 0.75 per cell  
+#&gt;   row cap   : 4 per person  
+#&gt;   bin edges : dp (public bounds; no budget spent)
+</code></pre>
+<p>Early rows (before position <code>order + 1</code>, which have no full history yet) are generated
+by marginalising the very same measured tensor, which is post-processing and costs
+nothing. The trade-off is cell sparsity: a wider conditioning grid spreads the same
+noisy counts more thinly, so reach for depth only when the extra structure is worth it.</p>
+<h2 id="sec:linked-multi-table-releases">Linked multi-table releases</h2>
+<p><code>synth_linked()</code> accepts a <code>dp_control()</code> too, giving a DP release across a whole
+key hierarchy at once. The privacy unit is the <strong>root entity</strong> (e.g. a patient):
+adding or removing one individual — its root row <em>and</em> every descendant row that
+cascades from it — changes the release within the budget. Contribution is bounded
+hierarchically, so <code>max_rows_per_person</code> here means the maximum children kept per
+parent for each child table: a single integer for every child table, or a named
+list keyed by table name. The root cap is always 1.</p>
+<pre><code class="language-r">set.seed(1)
+patients &lt;- data.frame(
+  id  = 1:300,
+  age = round(rnorm(300, 60, 11)),
+  sex = factor(sample(c(&quot;F&quot;, &quot;M&quot;), 300, TRUE)))
+adm &lt;- do.call(rbind, lapply(patients$id, function(pid) {
+  n &lt;- rpois(1, 1.4); if (n == 0) return(NULL)
+  data.frame(id = pid, admission_id = seq_len(n), los = 1L + rpois(n, 4))
+}))
+
+dp_link &lt;- dp_control(
+  epsilon = 4, mechanism = &quot;laplace&quot;,
+  max_rows_per_person = list(admissions = 6),        # &lt;= 6 admissions per patient
+  domain = &quot;public&quot;,
+  bounds = list(age = c(18, 100), los = c(0, 60)))
+
+res_link &lt;- synth_linked(
+  tables     = list(patients = patients, admissions = adm),
+  structures = list(patients = ~ id, admissions = ~ id / admission_id),
+  keys       = list(patients = &quot;id&quot;, admissions = c(&quot;id&quot;, &quot;admission_id&quot;)),
+  privacy    = dp_link, seed = 1)
+res_link$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 4 , pure eps )-DP, person level
+#&gt;   mechanism : laplace  
+#&gt;   model     : tree over 3 variables (linked: 2 tables) 
+#&gt;   histograms: 5 (per-table variable marginals + child count models, composed budget)
+#&gt;   noise     : Laplace scale 2.5 per cell  
+#&gt;     - patients       root, cap 1
+#&gt;     - admissions     child of patients, &lt;=6/parent, path cap 6 (2 rows dropped)
+#&gt;   bin edges : public (public bounds; no budget spent)
+</code></pre>
+<p>Each table’s own variable marginals and a children-per-parent <strong>count histogram</strong>
+are measured under one exactly-composed budget; the summed L1 (Laplace) and summed
+squared L2 (Gaussian zCDP) sensitivities add over every histogram, with each
+table’s contribution scaled by its per-entity <em>path cap</em> (the product of branching
+caps from the root). Synthetic children copy their synthetic parent’s surrogate
+key, so referential integrity holds by construction — <code>check_linkage()</code> confirms
+it:</p>
+<pre><code class="language-r">check_linkage(res_link)
+</code></pre>
+<pre><code class="language-plain message">#&gt; Linkage OK: keys unique, no orphan child rows.
+</code></pre>
+<p>By default each child table’s variables are modelled by their own within-table
+marginals, so the synthetic child <em>links</em> to a synthetic parent but is
+statistically independent of it.</p>
+<h3 id="sec:conditioning-children-on-the-synthetic-parent">Conditioning children on the synthetic parent</h3>
+<p><code>dp_control(cross_table = TRUE)</code> closes that gap. For each child table with a
+modellable immediate parent, the engine also measures <strong>parent-by-child joint
+marginals</strong> — counted at the child grain (one observation per child row, at the
+parent’s value carried down the foreign key). Their person-sensitivity is the
+child’s path cap, exactly like a child one-way marginal, so they fold into the
+same composed budget. The parent’s variables then enter the child’s Chow-Liu
+structure as fixed context nodes, and at generation the synthetic parent’s
+already-drawn value conditions the child draw:</p>
+<pre><code class="language-r">dp_cross &lt;- dp_control(
+  epsilon = 4, mechanism = &quot;laplace&quot;, cross_table = TRUE,
+  max_rows_per_person = list(admissions = 6),
+  domain = &quot;public&quot;,
+  bounds = list(age = c(18, 100), los = c(0, 60)))
+
+res_cross &lt;- synth_linked(
+  tables     = list(patients = patients, admissions = adm),
+  structures = list(patients = ~ id, admissions = ~ id / admission_id),
+  keys       = list(patients = &quot;id&quot;, admissions = c(&quot;id&quot;, &quot;admission_id&quot;)),
+  privacy    = dp_cross, seed = 1)
+res_cross$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 4 , pure eps )-DP, person level
+#&gt;   mechanism : laplace  
+#&gt;   model     : tree over 3 variables (linked: 2 tables) 
+#&gt;   histograms: 7 (per-table variable marginals + child count models, composed budget)
+#&gt;   noise     : Laplace scale 5.5 per cell  
+#&gt;     - patients       root, cap 1
+#&gt;     - admissions     child of patients, &lt;=6/parent, path cap 6, cond. on parent (2 rows dropped)
+#&gt;   bin edges : public (public bounds; no budget spent)
+</code></pre>
+<p>The accounting now lists <code>admissions</code> as <code>cond. on parent</code> and the extra joints
+raise the histogram count and the per-cell noise — the price of the added
+structure, still inside the same \((\epsilon, \delta)\). Each child variable’s
+single strongest predictor may be a parent variable or another child variable
+(under <code>dependence = &quot;independent&quot;</code> it is the best parent variable only), and a
+three-level hierarchy chains it: a grandchild conditions on its already-conditioned
+parent. Only the <em>immediate</em> parent conditions a child; deeper ancestors reach it
+through the parent’s synthesised values, as in Track A.</p>
+<p>Only the <em>immediate</em> parent conditions a child; deeper ancestors reach it through
+the parent’s synthesised values, as in Track A. Constraints are refused, as
+elsewhere under DP.</p>
+<h3 id="sec:modelling-a-child-table-s-rows-over-time">Modelling a child table’s rows over time</h3>
+<p>When a child table’s rows are a <em>time series</em> within each parent unit — repeated
+visits ordered by the child’s own key index — <code>dp_control(longitudinal = TRUE)</code>
+(or a vector of child-table names) models them as a within-unit <strong>DP Markov
+trajectory</strong> instead of exchangeable records. The children-per-parent count model
+doubles as the trajectory-length model; an initial-state model is measured over
+each unit’s first (earliest) child row; and a first-order transition matrix
+\(P(v_t \mid v_{t-1})\) is measured per variable over consecutive within-unit rows:</p>
+<pre><code class="language-r">set.seed(1)
+visits &lt;- do.call(rbind, lapply(patients$id, function(pid) {
+  k  &lt;- 2L + rpois(1, 1.2)
+  st &lt;- character(k); st[1] &lt;- sample(c(&quot;stable&quot;, &quot;worse&quot;), 1)
+  for (i in 2:k) st[i] &lt;- if (runif(1) &lt; 0.85) st[i - 1]
+                          else setdiff(c(&quot;stable&quot;, &quot;worse&quot;), st[i - 1])
+  data.frame(id = pid, visit_num = seq_len(k),
+             status = factor(st, levels = c(&quot;stable&quot;, &quot;worse&quot;)))
+}))
+
+dp_longi &lt;- dp_control(
+  epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+  max_rows_per_person = c(visits = 6), longitudinal = &quot;visits&quot;,
+  domain = &quot;public&quot;, bounds = list(age = c(18, 100)))
+
+res_longi &lt;- synth_linked(
+  tables     = list(patients = patients, visits = visits),
+  structures = list(patients = ~ id, visits = ~ id / visit_num),
+  keys       = list(patients = &quot;id&quot;, visits = c(&quot;id&quot;, &quot;visit_num&quot;)),
+  privacy    = dp_longi, seed = 1)
+res_longi$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.54 zCDP) 
+#&gt;   model     : tree over 3 variables (linked: 2 tables) 
+#&gt;   histograms: 6 (per-table variable marginals + child count models, composed budget)
+#&gt;   noise     : Gaussian sd 5.273 per cell  
+#&gt;     - patients       root, cap 1
+#&gt;     - visits         child of patients, &lt;=6/parent, path cap 6, DP Markov over rows (5 rows dropped)
+#&gt;   bin edges : public (public bounds; no budget spent)
+</code></pre>
+<p>The accounting lists <code>visits</code> as <code>DP Markov over rows</code>. The transition histograms
+have person-sensitivity <code>path_cap[parent] * (branching_cap - 1)</code> while the
+initial-state marginals sit at the parent path cap — heterogeneous, but folded into
+the same exact \((\epsilon, \delta)\). Over-cap units are prefix-truncated in temporal
+order so their consecutive pairs stay intact. This keeps a patient’s status
+<em>trending</em> across visits, the autocorrelation an exchangeable child would drop.</p>
+<h3 id="sec:combining-cross-table-conditioning-with-a-longitudinal-child">Combining cross-table conditioning with a longitudinal child</h3>
+<p>Setting <code>cross_table = TRUE</code> <strong>together with</strong> a longitudinal model on the same
+child combines the two: the child’s <strong>initial-state</strong> model is cross-conditioned on
+the synthetic parent — the first row of each unit draws from a parent-conditioned
+Chow-Liu tree — and the within-unit transition chain then carries that parent
+dependence across the trajectory. The parent shapes where a trajectory <em>starts</em>;
+the transitions stay parent-free, so the only extra cost is the <code>nC * nP</code>
+parent-by-child initial-state joints, at the same first-row sensitivity as the
+initial marginals:</p>
+<pre><code class="language-r">dp_both &lt;- dp_control(
+  epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+  max_rows_per_person = c(visits = 6), longitudinal = &quot;visits&quot;,
+  cross_table = TRUE, domain = &quot;public&quot;, bounds = list(age = c(18, 100)))
+
+res_both &lt;- synth_linked(
+  tables     = list(patients = patients, visits = visits),
+  structures = list(patients = ~ id, visits = ~ id / visit_num),
+  keys       = list(patients = &quot;id&quot;, visits = c(&quot;id&quot;, &quot;visit_num&quot;)),
+  privacy    = dp_both, seed = 1)
+res_both$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.54 zCDP) 
+#&gt;   model     : tree over 3 variables (linked: 2 tables) 
+#&gt;   histograms: 8 (per-table variable marginals + child count models, composed budget)
+#&gt;   noise     : Gaussian sd 5.446 per cell  
+#&gt;     - patients       root, cap 1
+#&gt;     - visits         child of patients, &lt;=6/parent, path cap 6, DP Markov over rows (initial state cond. on parent) (5 rows dropped)
+#&gt;   bin edges : public (public bounds; no budget spent)
+</code></pre>
+<p>The accounting now lists <code>visits</code> as <code>DP Markov over rows (initial state cond. on parent)</code>. A patient’s whole <code>status</code> trajectory can then inherit a dependence on
+their baseline attributes, not just autocorrelate with itself.</p>
+<h3 id="sec:baseline-columns-and-deeper-transitions-on-a-linked-child">Baseline columns and deeper transitions on a linked child</h3>
+<p>The two within-unit transition controls of the flat DP Markov engine also apply,
+per table, to a longitudinally-modelled linked child. <code>dp_control(baseline = c(...))</code> names subject-invariant columns of a child (matched against that child’s
+own columns) and holds them <strong>exactly constant</strong> within a unit — dropping their
+transition histograms — while <code>dp_control(transition_order = k, transition_cross = m)</code> deepens each time-varying column’s transition to its own last <code>k</code> values plus
+the lag-1 values of its <code>m</code> most associated companions. A higher order lowers the
+child’s transition sensitivity to <code>path_cap[parent] * (branching_cap - order)</code>, so
+the order must be at most one less than the child’s branching cap:</p>
+<pre><code class="language-r">dp_order2 &lt;- dp_control(
+  epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+  max_rows_per_person = c(visits = 6), longitudinal = &quot;visits&quot;,
+  transition_order = 2, domain = &quot;public&quot;, bounds = list(age = c(18, 100)))
+
+res_order2 &lt;- synth_linked(
+  tables     = list(patients = patients, visits = visits),
+  structures = list(patients = ~ id, visits = ~ id / visit_num),
+  keys       = list(patients = &quot;id&quot;, visits = c(&quot;id&quot;, &quot;visit_num&quot;)),
+  privacy    = dp_order2, seed = 1)
+res_order2$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.54 zCDP) 
+#&gt;   model     : tree over 3 variables (linked: 2 tables) 
+#&gt;   histograms: 6 (per-table variable marginals + child count models, composed budget)
+#&gt;   noise     : Gaussian sd 4.411 per cell  
+#&gt;     - patients       root, cap 1
+#&gt;     - visits         child of patients, &lt;=6/parent, path cap 6, DP Markov over rows (5 rows dropped)
+#&gt;         transitions: order 2 + 0 cross-parent(s) (sensitivity cap - order)
+#&gt;   bin edges : public (public bounds; no budget spent)
+</code></pre>
+<p>The <code>visits</code> line now reports <code>transitions: order 2</code>; with a baseline column the
+accounting would add a <code>baseline held: ...</code> line and charge one fewer transition
+histogram. Both settings compose with the combined cross-conditioned initial state
+above.</p>
+<h3 id="sec:anchoring-the-parent-across-the-whole-trajectory">Anchoring the parent across the whole trajectory</h3>
+<p>The combined cross-conditioned model above cross-conditions only a child’s
+<em>initial state</em>; the parent’s influence then rides the own-lag chain and fades.
+<code>dp_control(transition_parent = p)</code> instead re-injects the synthetic parent’s
+subject-invariant attributes into the child’s <strong>transition</strong> at every step — each
+time-varying column conditions its next value on the <code>p</code> immediate-parent
+attributes most strongly associated with it, so parent → child dependence stays
+anchored across the trajectory. The parents are chosen <strong>budget-neutrally</strong> from
+the parent-by-child joints the cross-conditioned initial state already measures, so
+it adds no histogram and no sensitivity — which is exactly why it <strong>requires</strong>
+<code>cross_table = TRUE</code>:</p>
+<pre><code class="language-r">dp_tp &lt;- dp_control(
+  epsilon = 6, delta = 1e-6, mechanism = &quot;gaussian&quot;,
+  max_rows_per_person = c(visits = 6), longitudinal = &quot;visits&quot;,
+  cross_table = TRUE, transition_parent = 1,
+  domain = &quot;public&quot;, bounds = list(age = c(18, 100)))
+
+res_tp &lt;- synth_linked(
+  tables     = list(patients = patients, visits = visits),
+  structures = list(patients = ~ id, visits = ~ id / visit_num),
+  keys       = list(patients = &quot;id&quot;, visits = c(&quot;id&quot;, &quot;visit_num&quot;)),
+  privacy    = dp_tp, seed = 1)
+res_tp$privacy
+</code></pre>
+<pre><code>#&gt; &lt;dp_accounting&gt; Track B differential privacy
+#&gt;   guarantee : (epsilon = 6 , delta = 1e-06 )-DP, person level
+#&gt;   mechanism : gaussian (rho = 0.54 zCDP) 
+#&gt;   model     : tree over 3 variables (linked: 2 tables) 
+#&gt;   histograms: 8 (per-table variable marginals + child count models, composed budget)
+#&gt;   noise     : Gaussian sd 5.446 per cell  
+#&gt;     - patients       root, cap 1
+#&gt;     - visits         child of patients, &lt;=6/parent, path cap 6, DP Markov over rows (initial state cond. on parent) (5 rows dropped)
+#&gt;         transitions: order 1 + 0 cross-parent(s) + 1 parent-attr(s) (sensitivity cap - order)
+#&gt;         parent-attrs: status ~ age 
+#&gt;   bin edges : public (public bounds; no budget spent)
+</code></pre>
+<p>The <code>visits</code> line reports <code>initial state cond. on parent</code> plus a `transitions: …</p>
+<ul>
+<li>1 parent-attr(s)<code>line and a</code>parent-attrs: status ~ …` mapping — at the same
+\((\epsilon, \delta)\) as the cross-conditioned-initial-state model without it.</li>
+</ul>
+<h2 id="sec:what-track-b-does-not-do-yet">What Track B does <em>not</em> do (yet)</h2>
+<ul>
+<li><strong>Cross-table conditioning beyond the immediate parent</strong> is not modelled;
+<code>cross_table = TRUE</code> conditions each child on its immediate parent only.</li>
+<li>Constraints (<code>rule()</code>) are refused under DP, because data-dependent rejection
+sampling would leak information the budget does not account for.</li>
+</ul>
+<p>Within those limits the guarantee is exact and reported. For anything labelled
+differentially private, keep the accounting record with the release. The
+discretisation adds no unaccounted leakage in either rigorous mode — supply
+public <code>bounds</code> (<code>domain = &quot;public&quot;</code>) to spend nothing on the domain, or let the
+default <code>domain = &quot;dp&quot;</code> estimate the edges privately and charge them to the
+budget.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/combine/npm/katex@0.18.4/dist/katex.min.js,npm/katex@0.18.4/dist/contrib/auto-render.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/js/render-katex.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

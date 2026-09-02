@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Linked multi-table cardiac data</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Linked multi-table cardiac data</h1></div>
+</div>
+<div class="body">
+<h2 id="sec:a-linked-cardiac-schema">A linked cardiac schema</h2>
+<p>Real clinical data rarely lives in one table. Here we build a small, <strong>fully
+synthetic</strong> cardiac example (never real patient data): patients, their cardiac
+admissions, and the labs taken during each admission.</p>
+<pre><code>patients (id)
+  └─ admissions (id / admission_id)
+       └─ labs    (id / admission_id / lab_number)
+</code></pre>
+<pre><code class="language-r">n_pat &lt;- 50
+patients &lt;- data.frame(
+  id     = seq_len(n_pat),
+  sex    = sample(c(&quot;F&quot;, &quot;M&quot;), n_pat, replace = TRUE, prob = c(0.45, 0.55)),
+  age    = round(rnorm(n_pat, 64, 11)),
+  smoker = sample(c(FALSE, TRUE), n_pat, replace = TRUE, prob = c(0.7, 0.3))
+)
+
+adm &lt;- do.call(rbind, lapply(patients$id, function(pid) {
+  k &lt;- 1 + rpois(1, 0.6)
+  data.frame(id = pid, admission_id = seq_len(k),
+             los_days = 1 + rpois(k, 3))
+}))
+
+labs &lt;- do.call(rbind, lapply(seq_len(nrow(adm)), function(i) {
+  k &lt;- 1 + rpois(1, 2)
+  data.frame(id = adm$id[i], admission_id = adm$admission_id[i],
+             lab_number = seq_len(k),
+             analyte = sample(c(&quot;troponin&quot;, &quot;LDL&quot;, &quot;creatinine&quot;), k, replace = TRUE),
+             value   = round(abs(rnorm(k, 2, 1.5)), 2))
+}))
+
+tables &lt;- list(patients = patients, admissions = adm, labs = labs)
+vapply(tables, nrow, integer(1))
+</code></pre>
+<pre><code>#&gt;   patients admissions       labs 
+#&gt;         50         80        244 
+</code></pre>
+<h2 id="sec:joint-synthesis-with-synth-linked">Joint synthesis with <code>synth_linked()</code></h2>
+<p><code>synth_linked()</code> takes a <code>structures</code> formula per table and the <code>keys</code>, and
+reads the hierarchy from them: each table’s key is its parent’s key plus one more
+column. Root tables are synthesised with the single-table engine; child tables
+are generated from their <strong>synthetic</strong> parent, with foreign keys copied over so
+referential integrity holds by construction.</p>
+<pre><code class="language-r">structures &lt;- list(
+  patients   = ~ id,
+  admissions = ~ id / admission_id,
+  labs       = ~ id / admission_id / lab_number
+)
+keys &lt;- list(
+  patients   = &quot;id&quot;,
+  admissions = c(&quot;id&quot;, &quot;admission_id&quot;),
+  labs       = c(&quot;id&quot;, &quot;admission_id&quot;, &quot;lab_number&quot;)
+)
+
+res &lt;- synth_linked(tables, structures = structures, keys = keys, seed = 1)
+res
+</code></pre>
+<pre><code>#&gt; &lt;synth_linked_result&gt;
+#&gt;   track        : A (high-utility; NOT differentially private)
+#&gt;   datasets (m) : 1 
+#&gt;   tables       : 3 
+#&gt;     - patients           50 rows  (input 50)  (root)
+#&gt;     - admissions         82 rows  (input 80)  child of patients
+#&gt;     - labs              234 rows  (input 244)  child of admissions
+#&gt;   method       : cart 
+#&gt; 
+#&gt; Get the tables with as.list(x)  
+#&gt; Verify linkage with check_linkage(x)
+</code></pre>
+<p>The number of children per parent is drawn from a learned count model
+(including parents with no children), and child variables are conditioned on the
+parent’s synthesised attributes.</p>
+<h2 id="sec:verifying-linkage">Verifying linkage</h2>
+<p><code>check_linkage()</code> confirms key uniqueness and the absence of orphan child rows.</p>
+<pre><code class="language-r">syn &lt;- as.list(res)
+check_linkage(res)
+</code></pre>
+<pre><code class="language-plain message">#&gt; Linkage OK: keys unique, no orphan child rows.
+</code></pre>
+<pre><code class="language-r"># every synthetic lab points at a real (synthetic) admission — no orphans
+all(paste(syn$labs$id, syn$labs$admission_id) %in%
+    paste(syn$admissions$id, syn$admissions$admission_id))
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<h2 id="sec:per-table-diagnostics">Per-table diagnostics</h2>
+<p><code>diagnose()</code> and <code>disclosure_risk()</code> accept the whole result and report one
+block per table.</p>
+<pre><code class="language-r">diagnose(tables, res)
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_diagnostics_list&gt; 3 tables
+#&gt; 
+#&gt; == patients ==
+#&gt; &lt;flexsynth_diagnostics&gt;
+#&gt;   rows        : real 50  synthetic 50 
+#&gt;   variables   : 4 
+#&gt; 
+#&gt; Univariate fit (smaller = closer):
+#&gt;  variable        type metric distance
+#&gt;        id     numeric     ks     0.00
+#&gt;       sex categorical    tvd     0.08
+#&gt;       age     numeric     ks     0.10
+#&gt;    smoker     logical    tvd     0.10
+#&gt;   mean distance: 0.0700   worst: age (0.1000)
+#&gt; 
+#&gt; Correlation structure (2 numeric vars):
+#&gt;   Frobenius diff: 0.6521   mean |diff|: 0.4611   max |diff|: 0.4611
+#&gt; 
+#&gt; Categorical association (Cramer's V, 2 vars):
+#&gt;   mean |diff|: 0.0000   max |diff|: 0.0000
+#&gt; 
+#&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
+#&gt;   pMSE: 0.00470   expected: 0.00500   ratio: 0.94 (1 = indistinguishable)
+#&gt; 
+#&gt; == admissions ==
+#&gt; &lt;flexsynth_diagnostics&gt;
+#&gt;   rows        : real 80  synthetic 82 
+#&gt;   variables   : 3 
+#&gt; 
+#&gt; Univariate fit (smaller = closer):
+#&gt;      variable    type metric distance
+#&gt;            id numeric     ks   0.0564
+#&gt;  admission_id numeric     ks   0.0152
+#&gt;      los_days numeric     ks   0.0680
+#&gt;   mean distance: 0.0465   worst: los_days (0.0680)
+#&gt; 
+#&gt; Correlation structure (3 numeric vars):
+#&gt;   Frobenius diff: 0.3669   mean |diff|: 0.1243   max |diff|: 0.2419
+#&gt; 
+#&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
+#&gt;   pMSE: 0.00023   expected: 0.00229   ratio: 0.10 (1 = indistinguishable)
+#&gt; 
+#&gt; == labs ==
+#&gt; &lt;flexsynth_diagnostics&gt;
+#&gt;   rows        : real 244  synthetic 234 
+#&gt;   variables   : 5 
+#&gt; 
+#&gt; Univariate fit (smaller = closer):
+#&gt;      variable        type metric distance
+#&gt;            id     numeric     ks   0.0711
+#&gt;  admission_id     numeric     ks   0.0450
+#&gt;    lab_number     numeric     ks   0.0345
+#&gt;       analyte categorical    tvd   0.0879
+#&gt;         value     numeric     ks   0.0894
+#&gt;   mean distance: 0.0656   worst: value (0.0894)
+#&gt; 
+#&gt; Correlation structure (4 numeric vars):
+#&gt;   Frobenius diff: 0.1646   mean |diff|: 0.0359   max |diff|: 0.1019
+#&gt; 
+#&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
+#&gt;   pMSE: 0.00348   expected: 0.00160   ratio: 2.17 (1 = indistinguishable)
+#&gt; 
+</code></pre>
+<p><code>disclosure_risk()</code> is most meaningful per table with the genuinely identifying
+columns named (excluding surrogate keys such as <code>id</code>, which are regenerated):</p>
+<pre><code class="language-r">disclosure_risk(patients, syn$patients,
+                quasi = c(&quot;age&quot;, &quot;sex&quot;, &quot;smoker&quot;), seed = 1)
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_disclosure&gt;
+#&gt;   rows            : real 50  synthetic 50 
+#&gt;   quasi-identifiers: age, sex, smoker 
+#&gt; 
+#&gt; Replicated uniques (identity risk):
+#&gt;   real sample-uniques : 33
+#&gt;   reproduced in syn   : 19  (57.58% of uniques, 38.00% of real rows)
+#&gt;   syn rows copying a real row: 37  (74.00% of syn)
+#&gt; 
+#&gt; Distance to closest record (Gower, 0 = exact copy):
+#&gt;   syn-&gt;real  : median 0.0000   5th pct 0.0000   exact copies 74.00%
+#&gt;   real-&gt;real : median 0.0081   (baseline)
+#&gt;   median syn distance is smaller than the real-neighbour baseline
+#&gt;   descriptive only: inspect lower-tail distances and exact copies; this is not a safety guarantee
+#&gt; 
+#&gt; Membership inference: not run (supply `holdout` of non-training records).
+#&gt; 
+#&gt; Attribute disclosure: not run (supply `target` = a sensitive column).
+</code></pre>
+<p>Passing the whole objects (<code>disclosure_risk(tables, res)</code>) also works and
+defaults to all shared columns per table — quick, but it will include surrogate
+keys, so prefer naming <code>quasi</code> for a real release. Constraints (<code>rule()</code>)
+currently apply to single-table <code>synth()</code>; enforce cross-table logic on the
+parent table before linking.</p>
+<p>The example data here is synthetic. Track A output is high-utility but carries
+no formal privacy guarantee — always read the disclosure diagnostics before
+sharing.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

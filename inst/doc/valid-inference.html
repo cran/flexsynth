@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Pooled inference and attribute-disclosure diagnostics</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Pooled inference and attribute-disclosure diagnostics</h1></div>
+</div>
+<div class="body">
+<h2 id="sec:why-analyse-multiple-synthetic-datasets">Why analyse multiple synthetic datasets</h2>
+<p><code>synth()</code> regenerates every column from a model fitted on the real data, using a
+freshly drawn skeleton — so its output is <em>fully synthetic</em> in the Reiter (2003)
+sense. Run the synthesiser twice and the analysis estimates can move. Analysing
+only one synthetic dataset does not quantify that between-synthesis variation;
+depending on the estimand, synthesis model, sample size, and analysis, its usual
+standard errors can therefore be misleading.</p>
+<p>This is why <code>synth()</code> can emit <code>m &gt; 1</code> datasets. Fit the analysis on each and
+combine the results using a published fully-synthetic rule. <code>flexsynth</code> provides
+two such rules; their large-sample calibration still relies on the assumptions
+of the synthesis and analysis models.</p>
+<pre><code class="language-r">n &lt;- 800
+real &lt;- data.frame(
+  id  = seq_len(n),
+  age = round(rnorm(n, 62, 11)),
+  sex = sample(c(&quot;F&quot;, &quot;M&quot;), n, replace = TRUE, prob = c(0.45, 0.55))
+)
+real$sbp &lt;- round(0.6 * real$age + ifelse(real$sex == &quot;M&quot;, 5, 0) +
+                    rnorm(n, 90, 10))
+
+res &lt;- synth(real, structure = ~ id, m = 10, seed = 1)
+res
+</code></pre>
+<pre><code>#&gt; &lt;synth_result&gt;
+#&gt;   track        : A (high-utility; NOT differentially private)
+#&gt;   datasets (m) : 10 
+#&gt;   rows each    : 800  (input: 800 )
+#&gt;   synthesised  : age, sex, sbp 
+#&gt;   unit-level   : age, sex, sbp (once per unit)
+#&gt;   method       : cart 
+#&gt; 
+#&gt; Get the data with as.data.frame(x) or x$syn[[i]] 
+</code></pre>
+<p>We asked for <code>m = 10</code> synthetic datasets. Increasing <code>m</code> reduces Monte Carlo
+variation in the pooled result; <code>m &gt;= 5</code> is a practical starting point, not a
+universal adequacy threshold.</p>
+<h2 id="sec:synth-glm-the-common-case"><code>synth_glm()</code> — the common case</h2>
+<p>For a linear or generalised-linear model, <code>synth_glm()</code> fits it on every
+synthetic dataset and pools the result in one call.</p>
+<pre><code class="language-r">pooled &lt;- synth_glm(res, sbp ~ age + sex)
+pooled
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_pool&gt; pooled inference from 10 synthetic dataset(s)
+#&gt;   rule: synthpop   population inference   (n = 800, k = 800)
+#&gt;         term estimate std.error statistic   p.value conf.low conf.high
+#&gt;  (Intercept) 87.20280   2.31110    37.732 1.47e-311 82.67313  91.73247
+#&gt;          age  0.64033   0.03574    17.915  9.03e-72  0.57027   0.71038
+#&gt;         sexM  5.74845   0.83329     6.898  5.26e-12  4.11523   7.38168
+</code></pre>
+<p>Compare that with the model fitted on the <strong>real</strong> data — the estimand we are
+trying to recover:</p>
+<pre><code class="language-r">summary(lm(sbp ~ age + sex, data = real))$coefficients[, 1:2]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th></th>
+<th align="right">Estimate</th>
+<th align="right">Std. Error</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>(Intercept)</td>
+<td align="right">86.199</td>
+<td align="right">2.128</td>
+</tr>
+<tr>
+<td>age</td>
+<td align="right">0.655</td>
+<td align="right">0.033</td>
+</tr>
+<tr>
+<td>sexM</td>
+<td align="right">5.694</td>
+<td align="right">0.748</td>
+</tr>
+</tbody>
+</table>
+<p>In this simulation, the pooled estimates should be close to the generating
+coefficients (an <code>age</code> slope of 0.6 and a male offset of 5). The reported
+standard errors apply the selected combining rule to the within- and
+between-synthesis quantities; they are not a guarantee of calibrated coverage
+for every dataset or model.</p>
+<p>By default the standard error targets the population the real data was drawn
+from. If instead you want the standard error an analyst of the <em>original</em> sample
+would have reported, set <code>population_inference = FALSE</code>.</p>
+<h2 id="sec:pool-synth-any-estimator"><code>pool_synth()</code> — any estimator</h2>
+<p><code>synth_glm()</code> is a thin wrapper. For anything else — a quantile, a survival
+model, a hand-rolled statistic — pass <code>pool_synth()</code> a function that runs on one
+synthetic <code>data.frame</code> and returns either a fitted model (with <code>coef()</code> /
+<code>vcov()</code> methods) or an explicit <code>list(estimate =, variance =)</code>.</p>
+<pre><code class="language-r"># A proportion and its variance, supplied directly.
+pool_synth(res, function(d) {
+  p &lt;- mean(d$sex == &quot;M&quot;)
+  list(estimate = c(prop_male = p),
+       variance = c(prop_male = p * (1 - p) / nrow(d)))
+})
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_pool&gt; pooled inference from 10 synthetic dataset(s)
+#&gt;   rule: synthpop   population inference   (n = 800, k = 800)
+#&gt;       term estimate std.error statistic   p.value conf.low conf.high
+#&gt;  prop_male  0.55912    0.0184    30.391 7.26e-203  0.52307   0.59518
+</code></pre>
+<p>Two combining rules are available via <code>rule =</code>: the default <code>&quot;synthpop&quot;</code> rule
+matching Raab, Nowok &amp; Dibben (2016), whose implemented variance estimate is
+non-negative, and the <code>&quot;reiter&quot;</code> fully-synthetic rule from Reiter (2003), which
+needs <code>m &gt;= 2</code> and can produce a negative variance estimate (reported as <code>NA</code>).
+Choose the rule to match the release and inferential target rather than by the
+size of its standard error.</p>
+<h2 id="sec:compare-estimates-analysis-specific-utility"><code>compare_estimates()</code> — analysis-specific utility</h2>
+<p><code>diagnose()</code> (see <code>vignette(&quot;getting-started&quot;)</code>) asks a general question: can a
+model tell real from synthetic records? <code>compare_estimates()</code> asks the question
+an analyst actually cares about: <em>does my regression come out the same?</em> It fits
+the analysis on both sides — pooling the synthetic side automatically — and
+reports, per term, the confidence-interval overlap (Karr et al. 2006; 1 means
+identical intervals, 0 means they just touch, negative means disjoint) and the
+standardised difference of the estimates.</p>
+<pre><code class="language-r">compare_estimates(real, res, function(d) lm(sbp ~ age + sex, data = d))
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_utility&gt; real-vs-synthetic estimate comparison (synthetic pooled) 
+#&gt;   CI overlap (1 = identical, &lt;0 = disjoint) at 95%; std_diff = |est_real - est_syn| / se_real
+#&gt;         term est_real est_syn overlap std_diff
+#&gt;  (Intercept)  86.1992 87.2028   0.886    0.472
+#&gt;          age   0.6549  0.6403   0.893    0.443
+#&gt;         sexM   5.6942  5.7485   0.949    0.073
+#&gt;   mean overlap: 0.909
+</code></pre>
+<p>Larger interval overlap and smaller standardised differences indicate better
+agreement for this chosen analysis. They are utility diagnostics, not evidence
+that every analysis will agree or that the synthetic data is safe to release.</p>
+<h2 id="sec:attribute-disclosure-tcap">Attribute disclosure — TCAP</h2>
+<p>Reproducing an analysis well is a <em>utility</em> win, but the same key-to-target
+structure an analyst exploits is what an attacker exploits. <code>disclosure_risk()</code>
+gains a <code>target =</code> argument for exactly this: the <strong>Target Correct Attribution
+Probability</strong> (TCAP; Taub, Elliot et al.). An attacker who knows a real record’s
+quasi-identifier keys looks up the synthetic records sharing those keys and reads
+off the conditional distribution of the sensitive <code>target</code>. TCAP averages the
+synthetic probability of the true value over real records whose keys occur in
+the synthetic data. The reported <code>baseline</code> evaluates a marginal-only attacker
+on those same covered records, so <code>lift</code> is the <em>excess</em> attribution the keys
+buy. Inspect <code>coverage</code> as well: TCAP can otherwise look favourable simply
+because difficult records have no synthetic key match. The
+<code>baseline_unconditional</code> value provides context across all scored real records.</p>
+<p>TCAP is meant for categorical keys and target, so we use a small categorical
+dataset where a sensitive status depends on the quasi-identifiers.</p>
+<pre><code class="language-r">m &lt;- 800
+clinic &lt;- data.frame(
+  region = sample(c(&quot;N&quot;, &quot;S&quot;, &quot;E&quot;, &quot;W&quot;), m, replace = TRUE),
+  agecat = sample(c(&quot;40s&quot;, &quot;50s&quot;, &quot;60s&quot;, &quot;70s&quot;), m, replace = TRUE)
+)
+# hypertension risk rises steeply with age, with a small regional bump.
+prob_htn &lt;- c(&quot;40s&quot; = 0.12, &quot;50s&quot; = 0.40, &quot;60s&quot; = 0.75, &quot;70s&quot; = 0.93)
+reg_bump &lt;- c(&quot;N&quot; = 0, &quot;S&quot; = 0, &quot;E&quot; = 0.03, &quot;W&quot; = 0.05)
+p &lt;- pmin(0.98, prob_htn[clinic$agecat] + reg_bump[clinic$region])
+clinic$hypertension &lt;- ifelse(runif(m) &lt; p, &quot;yes&quot;, &quot;no&quot;)
+clinic$id &lt;- seq_len(m)
+
+cres &lt;- synth(clinic, ~ id, m = 1, seed = 1)
+</code></pre>
+<p>Name the sensitive column as <code>target</code>; the remaining quasi-identifiers become the
+attacker’s keys.</p>
+<pre><code class="language-r">disclosure_risk(clinic, cres,
+                quasi  = c(&quot;region&quot;, &quot;agecat&quot;, &quot;hypertension&quot;),
+                target = &quot;hypertension&quot;,
+                seed   = 1)
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_disclosure&gt;
+#&gt;   rows            : real 800  synthetic 800 
+#&gt;   quasi-identifiers: region, agecat, hypertension 
+#&gt; 
+#&gt; Replicated uniques (identity risk):
+#&gt;   real sample-uniques : 3
+#&gt;   reproduced in syn   : 3  (100.00% of uniques, 0.38% of real rows)
+#&gt;   syn rows copying a real row: 800  (100.00% of syn)
+#&gt; 
+#&gt; Distance to closest record (Gower, 0 = exact copy):
+#&gt;   syn-&gt;real  : median 0.0000   5th pct 0.0000   exact copies 100.00%
+#&gt;   real-&gt;real : median 0.0000   (baseline)
+#&gt;   median syn distance is not smaller than the real-neighbour baseline
+#&gt;   descriptive only: inspect lower-tail distances and exact copies; this is not a safety guarantee
+#&gt; 
+#&gt; Membership inference: not run (supply `holdout` of non-training records).
+#&gt; 
+#&gt; Attribute disclosure (TCAP, target = hypertension):
+#&gt;   TCAP 0.707   baseline 0.506   lift +0.200   (coverage 100.0%, keys: region, agecat)
+#&gt;   key-conditioning attributes the target well above the covered-record margin -&gt; inspect
+</code></pre>
+<p>Read the <code>Attribute disclosure</code> block: a <code>lift</code> well above zero means the
+synthetic data lets an attacker attribute the true <code>hypertension</code> status
+meaningfully better than the marginal rate alone — here because <code>agecat</code> carries
+real signal about it. That is a governance signal, not a verdict: some attribute
+association is the whole point of useful data. Weigh the lift against how
+sensitive the target is and who receives the release. A <code>lift</code> near zero means
+the keys add almost nothing beyond the margin.</p>
+<h2 id="sec:where-this-fits">Where this fits</h2>
+<p>Track A output must never be described as differentially private. The tools here
+provide evidence for a documented release review, but the release decision must
+also consider data sensitivity, plausible attackers, access controls, and
+independent governance review. For a formal privacy guarantee instead, see
+<code>vignette(&quot;differential-privacy&quot;)</code> and verify all of its stated domain and
+budget-accounting conditions. Pooled inference (<code>pool_synth()</code>, <code>synth_glm()</code>)
+is a Track A tool — inference from a differentially private release must also
+account for DP noise and is out of scope here.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>
