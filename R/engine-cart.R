@@ -73,7 +73,7 @@ synth_skeleton <- function(data, st, control) {
   id <- st$id
   ord <- order_rows(data, st)
   rdat <- data[ord, , drop = FALSE]
-  blocks <- split(seq_len(nrow(rdat)), rdat[[id]])   # row indices per unit, in order
+  blocks <- split(seq_len(nrow(rdat)), rdat[[id]], drop = TRUE)   # row indices per unit, in order
   sizes <- lengths(blocks)
   by_size <- split(seq_along(blocks), sizes)         # unit positions grouped by size
 
@@ -98,22 +98,46 @@ synth_skeleton <- function(data, st, control) {
 
 # ---------------------------------------------------------------------------
 # CART primitives (fit / apply are split so a fitted model can be reused across
-# time positions without refitting — essential for the transition model).
+# time positions without refitting -- essential for the transition model).
 # ---------------------------------------------------------------------------
 
-# Coerce character/logical predictors to factors; optionally align factor levels
-# to a reference frame so rpart does not choke on unseen levels in new data.
-prep_predictors <- function(x, levels_from = NULL) {
+# Coerce character/logical predictors to factors; optionally collapse very
+# high-cardinality unordered factors to prevent exponential 2^(k-1) split
+# searches in rpart, and align factor levels to a reference frame at apply time.
+prep_predictors <- function(x, levels_from = NULL, max_levels = NULL) {
   x <- as.data.frame(x, stringsAsFactors = FALSE)
+  other_lbl <- ".flexsynth_other"
   for (nm in names(x)) {
     if (is.character(x[[nm]]) || is.logical(x[[nm]])) {
       x[[nm]] <- factor(x[[nm]])
     }
   }
-  if (!is.null(levels_from)) {
+  if (is.null(levels_from)) {
+    if (!is.null(max_levels) && is.numeric(max_levels) && max_levels >= 2L) {
+      for (nm in names(x)) {
+        col <- x[[nm]]
+        if (is.factor(col) && !is.ordered(col) && nlevels(col) > max_levels) {
+          ch <- as.character(col)
+          tab <- sort(table(ch), decreasing = TRUE)
+          keep_k <- min(length(tab), as.integer(max_levels) - 1L)
+          top_levs <- names(tab)[seq_len(keep_k)]
+          mapped <- ifelse(is.na(ch) | ch %in% top_levs, ch, other_lbl)
+          x[[nm]] <- factor(mapped, levels = c(top_levs, other_lbl))
+        }
+      }
+    }
+  } else {
     for (nm in names(x)) {
       if (is.factor(levels_from[[nm]])) {
-        x[[nm]] <- factor(x[[nm]], levels = levels(levels_from[[nm]]))
+        ref_levs <- levels(levels_from[[nm]])
+        if (other_lbl %in% ref_levs) {
+          ch <- as.character(x[[nm]])
+          unseen <- !is.na(ch) & !(ch %in% ref_levs)
+          if (any(unseen)) ch[unseen] <- other_lbl
+          x[[nm]] <- factor(ch, levels = ref_levs)
+        } else {
+          x[[nm]] <- factor(x[[nm]], levels = ref_levs)
+        }
       }
     }
   }
@@ -160,16 +184,26 @@ cart_fit <- function(y, xtrain, control, bootstrap = isTRUE(control$proper)) {
     stop("method = \"cart\" needs the 'rpart' package. install.packages(\"rpart\").",
          call. = FALSE)
   }
-  xtrain <- prep_predictors(xtrain)
   yy <- y
   if (isTRUE(bootstrap)) {                      # posterior-predictive approximation
     bi <- sample.int(length(y), length(y), replace = TRUE)
     yy <- y[bi]
     xtrain <- xtrain[bi, , drop = FALSE]
   }
+  if (length(unique(yy[!is.na(yy)])) <= 1L) {
+    xtrain <- prep_predictors(xtrain)
+    return(list(fit = NULL, y = yy, tr_leaf = rep(1L, length(yy)), xref = xtrain))
+  }
   method <- if (is.numeric(yy)) "anova" else "class"
+  resp_fit <- if (is.factor(yy)) droplevels(yy) else yy
+  n_cls <- if (method == "class") {
+    if (is.factor(resp_fit)) nlevels(resp_fit)
+    else length(unique(resp_fit[!is.na(resp_fit)]))
+  } else 0L
+  max_lv <- if (method == "class" && n_cls >= 3L) 16L else 64L
+  xtrain <- prep_predictors(xtrain, max_levels = max_lv)
   ctrl_args <- utils::modifyList(list(minbucket = 5L, cp = 1e-4), control$cart)
-  df <- data.frame(.y = yy, xtrain, check.names = FALSE)
+  df <- data.frame(.y = resp_fit, xtrain, check.names = FALSE)
   fit <- rpart::rpart(.y ~ ., data = df, method = method,
                       control = do.call(rpart::rpart.control, ctrl_args))
   list(fit = fit, y = yy, tr_leaf = train_leaves(fit), xref = xtrain)
@@ -177,6 +211,9 @@ cart_fit <- function(y, xtrain, control, bootstrap = isTRUE(control$proper)) {
 
 # Draw synthetic values for new rows from a model returned by cart_fit().
 cart_apply <- function(model, xsyn) {
+  if (is.null(model$fit)) {
+    return(sample_draw(model$y, nrow(xsyn), proper = FALSE))
+  }
   xsyn <- prep_predictors(xsyn, levels_from = model$xref)
   draw_from_leaves(model$y, model$tr_leaf, predict_leaves(model$fit, xsyn))
 }
@@ -218,10 +255,32 @@ subject_level_cols <- function(data, id, cols) {
 # registered method, conditioning on the columns synthesised before it (subject
 # to any `predictor_matrix` restriction). Returns `syn` with the new cols.
 synth_sequence <- function(train, syn, cols, available, methods, control,
-                           na_map = NULL) {
+                           na_map = NULL, tprep = NULL) {
   n_syn  <- nrow(syn)
   pm     <- control$predictor_matrix
   smooth <- smoothing_targets(control, cols)
+  cal_on <- !is.null(tprep) && isTRUE(tprep$active) &&
+    identical(tprep$tc$mode, "auto") && isTRUE(tprep$tc$calendar_features)
+  cal_anchors <- if (cal_on) {
+    setdiff(tprep$temp_cols, c(names(tprep$chains), names(tprep$intervals)))
+  } else character(0)
+
+  # Pre-attach calendar features for any already-available anchor predictors
+  if (cal_on && length(available)) {
+    for (av in intersect(available, cal_anchors)) {
+      sp <- tprep$specs[[av]]
+      if (sp$kind %in% c("Date", "POSIXct", "POSIXlt")) {
+        c_tr <- compute_calendar_predictors(train[[av]], sp, paste0(".cal_", av))
+        c_sy <- compute_calendar_predictors(syn[[av]], sp, paste0(".cal_", av))
+        for (nm in names(c_tr)) {
+          train[[nm]] <- c_tr[[nm]]
+          syn[[nm]]   <- c_sy[[nm]]
+          if (!(nm %in% available)) available <- c(available, nm)
+        }
+      }
+    }
+  }
+
   for (v in cols) {
     y     <- train[[v]]
     preds <- allowed_predictors(pm, v, available)
@@ -232,6 +291,18 @@ synth_sequence <- function(train, syn, cols, available, methods, control,
     if (v %in% smooth) val <- smooth_draw(val, y[rows])
     syn[[v]] <- val
     available <- c(available, v)
+    if (cal_on && v %in% cal_anchors) {
+      sp <- tprep$specs[[v]]
+      if (sp$kind %in% c("Date", "POSIXct", "POSIXlt")) {
+        c_tr <- compute_calendar_predictors(train[[v]], sp, paste0(".cal_", v))
+        c_sy <- compute_calendar_predictors(syn[[v]], sp, paste0(".cal_", v))
+        for (nm in names(c_tr)) {
+          train[[nm]] <- c_tr[[nm]]
+          syn[[nm]]   <- c_sy[[nm]]
+          available <- c(available, nm)
+        }
+      }
+    }
   }
   syn
 }
@@ -265,14 +336,15 @@ assemble_frame <- function(pred, nonlag_df, rows, lag_fun = NULL) {
 
 # Fill the time-varying columns of `syn` with an initial-state + Markov
 # transition model. For each variable we fit two models on the real data:
-#   * initial  — the first row of each unit, conditioned on baseline + structural
+#   * initial  -- the first row of each unit, conditioned on baseline + structural
 #                indices + earlier-in-sequence current-row variables;
-#   * transition — every later row, additionally conditioned on the lag-1 value
+#   * transition -- every later row, additionally conditioned on the lag-1 value
 #                of every time-varying variable (autocorrelation + cross-lags).
 # Generation then proceeds position by position (t = 1, 2, ...): the lag columns
 # for position t are read from the already-synthesised rows at position t - 1.
 synth_temporal <- function(data, syn, st, subj_cols, time_cols, fixed_cols,
-                           methods, control, na_map = NULL) {
+                           methods, control, na_map = NULL,
+                           mono_cols = character(0)) {
   id     <- st$id
   pm     <- control$predictor_matrix
   smooth <- smoothing_targets(control, time_cols)
@@ -298,6 +370,7 @@ synth_temporal <- function(data, syn, st, subj_cols, time_cols, fixed_cols,
   tran_pred <- stats::setNames(vector("list", length(time_cols)), time_cols)
   init_models <- stats::setNames(vector("list", length(time_cols)), time_cols)
   tran_models <- stats::setNames(vector("list", length(time_cols)), time_cols)
+  mono_deltas <- list()
 
   earlier <- character(0)
   for (v in time_cols) {
@@ -323,7 +396,13 @@ synth_temporal <- function(data, syn, st, subj_cols, time_cols, fixed_cols,
       nfrow <- which(nonfirst & obs_v); if (!length(nfrow)) nfrow <- which(nonfirst)
       tframe <- assemble_frame(tpred, rdat, nfrow,
                                lag_fun = function(w) rlags[[paste0(".lag_", w)]][nfrow])
-      tran_models[[v]] <- fit_var(rdat[[v]][nfrow], tframe, tpred, meth, control)
+      y_tran <- rdat[[v]][nfrow]
+      if (v %in% mono_cols) {
+        prev_r <- rlags[[paste0(".lag_", v)]][nfrow]
+        y_tran <- ifelse(is.na(prev_r), 0, pmax(0, y_tran - prev_r))
+        mono_deltas[[v]] <- y_tran
+      }
+      tran_models[[v]] <- fit_var(y_tran, tframe, tpred, meth, control)
     }
     earlier <- c(earlier, v)
   }
@@ -350,7 +429,14 @@ synth_temporal <- function(data, syn, st, subj_cols, time_cols, fixed_cols,
         xsyn  <- assemble_frame(init_pred[[v]], syn, rows_t)
       }
       val <- apply_var(model, xsyn, length(rows_t), control)
-      if (v %in% smooth) val <- smooth_draw(val, rdat[[v]])
+      if (use_transition && (v %in% mono_cols)) {
+        if (v %in% smooth) val <- smooth_draw(val, mono_deltas[[v]])
+        val <- pmax(0, val)
+        prev_v <- syn[[v]][prev_idx[rows_t]]
+        val <- ifelse(is.na(prev_v), val, prev_v + val)
+      } else if (v %in% smooth) {
+        val <- smooth_draw(val, rdat[[v]])
+      }
       syn[[v]][rows_t] <- val
     }
   }
@@ -365,15 +451,16 @@ synth_temporal <- function(data, syn, st, subj_cols, time_cols, fixed_cols,
 # unit identifier, structural indices, and any predictor columns attached ahead
 # of time). Subject-invariant columns are synthesised once per unit and
 # broadcast; time-varying columns get the autoregressive temporal model.
-#   * `subj_fixed` — predictor columns available at the subject grain (constant
+#   * `subj_fixed` -- predictor columns available at the subject grain (constant
 #     within a unit, e.g. a linked child's parent attributes). For a plain single
 #     table this is empty.
-#   * `time_fixed` — predictor columns available at the row grain (structural
+#   * `time_fixed` -- predictor columns available at the row grain (structural
 #     indices, plus any carried attributes).
 # Both must already be present in `train` and in `syn`.
 fill_columns <- function(train, syn, st, subj_cols, time_cols,
                          subj_fixed, time_fixed, methods, control,
-                         na_map = NULL) {
+                         na_map = NULL, tprep = NULL,
+                         mono_cols = character(0)) {
   id_col <- st$id
 
   if (length(subj_cols)) {
@@ -381,14 +468,14 @@ fill_columns <- function(train, syn, st, subj_cols, time_cols,
     sdat <- train[!duplicated(train[[id_col]]), c(keepc, subj_cols), drop = FALSE]
     ssyn <- syn[!duplicated(syn[[id_col]]), keepc, drop = FALSE]
     ssyn <- synth_sequence(sdat, ssyn, subj_cols, subj_fixed, methods, control,
-                           na_map)
+                           na_map, tprep = tprep)
     pos <- match(syn[[id_col]], ssyn[[id_col]])
     for (v in subj_cols) syn[[v]] <- ssyn[[v]][pos]
   }
 
   if (length(time_cols)) {
     syn <- synth_temporal(train, syn, st, subj_cols, time_cols, time_fixed,
-                          methods, control, na_map)
+                          methods, control, na_map, mono_cols = mono_cols)
   }
   syn
 }
@@ -402,16 +489,19 @@ fill_columns <- function(train, syn, st, subj_cols, time_cols,
 # once per unit and broadcast; remaining time-varying columns are synthesised
 # with the autoregressive temporal model.
 synthesise_once <- function(data, st, subj_cols, time_cols, fixed_cols,
-                            methods, control, na_map = NULL) {
+                            methods, control, na_map = NULL, tprep = NULL,
+                            mono_cols = character(0)) {
   if (identical(control$count_model, "conditional") &&
       length(subj_cols) && length(st$nested)) {
     return(synthesise_once_conditional(data, st, subj_cols, time_cols,
-                                       fixed_cols, methods, control, na_map))
+                                       fixed_cols, methods, control, na_map,
+                                       tprep = tprep, mono_cols = mono_cols))
   }
   syn <- synth_skeleton(data, st, control)
   syn <- fill_columns(data, syn, st, subj_cols, time_cols,
                       subj_fixed = character(0), time_fixed = fixed_cols,
-                      methods, control, na_map)
+                      methods, control, na_map, tprep = tprep,
+                      mono_cols = mono_cols)
   syn <- syn[names(data)]          # restore (augmented) column order
   rownames(syn) <- NULL
   syn
@@ -425,11 +515,12 @@ synthesise_once <- function(data, st, subj_cols, time_cols, fixed_cols,
 # the size-covariate dependence is preserved; time-varying columns are then filled
 # by the usual autoregressive model.
 synthesise_once_conditional <- function(data, st, subj_cols, time_cols,
-                                        fixed_cols, methods, control, na_map) {
+                                        fixed_cols, methods, control, na_map,
+                                        tprep = NULL, mono_cols = character(0)) {
   id  <- st$id
   ord <- order_rows(data, st)
   rdat <- data[ord, , drop = FALSE]
-  blocks <- split(seq_len(nrow(rdat)), rdat[[id]])
+  blocks <- split(seq_len(nrow(rdat)), rdat[[id]], drop = TRUE)
   sizes  <- lengths(blocks)
   by_size <- split(seq_along(blocks), sizes)
   n_units <- length(blocks)
@@ -443,7 +534,7 @@ synthesise_once_conditional <- function(data, st, subj_cols, time_cols,
   usyn <- data.frame(.row = seq_len(n_units))
   usyn[[id]] <- seq_len(n_units)
   usyn <- synth_sequence(unit, usyn, subj_cols, available = character(0),
-                         methods, control, na_map)
+                         methods, control, na_map, tprep = tprep)
 
   # 2. per-unit size, conditional on the synthesised covariates (CART); fall back
   #    to the marginal size bootstrap when rpart is unavailable.
@@ -476,7 +567,7 @@ synthesise_once_conditional <- function(data, st, subj_cols, time_cols,
   # 4. time-varying columns (subject covariates already present in `syn`).
   if (length(time_cols))
     syn <- synth_temporal(data, syn, st, subj_cols, time_cols, fixed_cols,
-                          methods, control, na_map)
+                          methods, control, na_map, mono_cols = mono_cols)
 
   syn <- syn[names(data)]
   rownames(syn) <- NULL

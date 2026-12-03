@@ -239,7 +239,8 @@ a release as safe.</p>
 numeric methods <code>norm</code> and <code>normrank</code>.</p>
 <pre><code class="language-r">list_methods()
 </code></pre>
-<pre><code>#&gt; [1] &quot;cart&quot;     &quot;ctree&quot;    &quot;forest&quot;   &quot;norm&quot;     &quot;normrank&quot; &quot;sample&quot;  
+<pre><code>#&gt;  [1] &quot;cart&quot;     &quot;ctree&quot;    &quot;forest&quot;   &quot;logreg&quot;   &quot;norm&quot;     &quot;normrank&quot;
+#&gt;  [7] &quot;pmm&quot;      &quot;poisson&quot;  &quot;polyreg&quot;  &quot;sample&quot;  
 </code></pre>
 <p>Set one method for all variables, or per variable via <code>synth_control()</code>:</p>
 <pre><code class="language-r">ctrl &lt;- synth_control(method = c(sbp = &quot;norm&quot;, age = &quot;cart&quot;))

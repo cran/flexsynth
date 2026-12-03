@@ -1,32 +1,37 @@
 Package: flexsynth
 Type: Package
-Title: Flexible Synthetic Data for Nested, Longitudinal and Linked
-        Multi-Table Data
-Version: 0.2.1
+Title: Flexible Synthetic Data for Relational and Temporal Data
+Version: 0.3.6
 Authors@R: person(given = "Yee How", family = "Lau",
-    email = "lauyeehow1986@gmail.com", role = c("aut", "cre"))
-Description: Generates utility-oriented synthetic data for supported flat,
-    nested, longitudinal and tree-linked multi-table designs, including patients,
-    admissions, procedures and laboratory results linked by identifiers. The
-    default engine uses sequential conditional synthesis; an opt-in
-    differentially private engine implements person-level (epsilon, delta)
-    mechanisms and records their budget accounting. Synthetic output is not
-    anonymisation. Empirical utility and disclosure-risk diagnostics are
-    descriptive and do not by themselves establish that a release is safe.
+    email = "lauyeehow1986@gmail.com", role = c("aut", "cre", "cph"))
+Description: Generates utility-oriented synthetic data for flat, nested,
+    longitudinal, and relational multi-table schemas in 'R', including
+    tree-linked hierarchies, Star schemas, Fan schemas, Snowflake chains,
+    associative bridges, and Diamond foreign-key directed acyclic graphs, with
+    native support for Date, POSIXct, POSIXlt, difftime, and hms columns.
+    The default engine uses sequential conditional synthesis via Classification
+    and Regression Trees (CART) as in Nowok, Raab, and Dibben (2016)
+    <doi:10.18637/jss.v074.i11>, random forests, and generalised linear
+    models; an opt-in differentially private (DP) engine implements
+    person-level (epsilon, delta) mechanisms including AIM-style adaptive
+    selection (McKenna et al. 2022) <doi:10.14778/3551793.3551817> and records
+    exact budget accounting. Synthetic output is not anonymisation, and
+    empirical utility and disclosure-risk diagnostics are descriptive.
 License: MIT + file LICENSE
 Encoding: UTF-8
 RoxygenNote: 7.3.3
 Depends: R (>= 4.1)
 Imports: graphics, grDevices, parallel, stats, utils
-Suggests: testthat (>= 3.0.0), rpart, ranger, partykit, data.table,
+Suggests: testthat (>= 3.0.0), rpart, ranger, partykit, data.table, dm,
         knitr, litedown
 Config/testthat/edition: 3
 VignetteBuilder: litedown
-URL: https://github.com/lauyeehow1986-hub/Flexsynth
+URL: https://lauyeehow1986-hub.github.io/Flexsynth/,
+        https://github.com/lauyeehow1986-hub/Flexsynth
 BugReports: https://github.com/lauyeehow1986-hub/Flexsynth/issues
 NeedsCompilation: no
-Packaged: 2026-08-19 00:32:29 UTC; lauye
-Author: Yee How Lau [aut, cre]
+Packaged: 2026-12-02 23:44:53 UTC; lauye
+Author: Yee How Lau [aut, cre, cph]
 Maintainer: Yee How Lau <lauyeehow1986@gmail.com>
 Repository: CRAN
-Date/Publication: 2026-09-02 12:00:02 UTC
+Date/Publication: 2026-12-03 14:00:02 UTC

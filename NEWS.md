@@ -1,3 +1,132 @@
+# flexsynth 0.3.6
+
+## Bug fixes
+
+* Bounded unordered categorical response cardinality (`> 20` levels -> top 19 + catch-all during tree construction only) in `ctree_fit()` to eliminate cubic $O((K_y K_x)^3)$ covariance hangs in `partykit::ctree()` on high-cardinality targets (`vcd::Baseball` `name2`), while still sampling full uncollapsed original values from terminal leaves.
+* Dropped unused factor response levels (`droplevels()`) and checked effective class count before setting predictor collapsing limits in `cart_fit()`, eliminating $O(2^{K-1})$ `rpart()` C-level hangs when a 3+ level factor target has only `<= 2` observed levels in a training subset (`caret::Sacramento` Star schema) while preserving all declared factor levels in synthetic draws.
+
+# flexsynth 0.3.5
+
+## Bug fixes
+
+* Pruned 1-level / constant factor predictors (such as upstream missingness `.na_*` indicators on observed target rows or constant factors) via `prune_linear_predictors()` before `stats::glm()` / `stats::model.matrix()` across `norm`, `normrank`, `pmm`, `logreg`, `polyreg`, and `poisson` (including clean intercept-only/marginal fallback and unseen-level pruning for GLMs), eliminating `contrasts can be applied only to factors with 2 or more levels` errors under mixed/parametric synthesis.
+* Added `drop = TRUE` when grouping by unit/foreign-key identifiers in `synth_skeleton()`, `synthesise_once_conditional()`, `apply_constraints()`, `dp_contribution_bound()`, `reconcile_sum_rules()`, and `detect_monotone_temporal_cols()` so `factor` identifiers carrying unused levels never create phantom empty blocks (`replacement has 1 row, data has 0`).
+
+# flexsynth 0.3.4
+
+## Bug fixes & improvements
+
+* Fixed `subscript out of bounds` crashes across all Track B DP engines (`dp_fit_model()`, adaptive/annealed, AIM, PGM reconciliation, GreedyBayes, longitudinal transitions/tensors, and cross-table linked fitters) whenever a child or constant/DP-set-union-collapsed column had a single bin (`nbin == 1L`): replaced `t(apply(..., 1L, dp_normalise))` dimension-dropping matrix transposes with a dimension-safe `dp_row_normalise()` helper.
+* Extended DP set-union character category discovery (`domain = "dp"`, `delta > 0`) to longitudinal DP (`synth(..., structure = ~ id / visit, privacy = dp_control(...))`) with exact `(epsilon, delta)` composition accounting over shared `domain_frac`, matching flat DP while keeping fail-closed guards for `domain = "public"` and `delta = 0`.
+* Fixed minor missing-space typography in `dp_classify_columns()` category/type error messages.
+
+# flexsynth 0.3.3
+
+## Bug Fixes & Stability Hardening
+
+* Hardened `ctree_fit()` / `ctree_draw()` against `partykit::ctree()`'s
+  `>= 31`-level unordered split crash and combinatorial slowdown by collapsing
+  high-cardinality unordered predictors via `prep_predictors(..., max_levels = 16L)`,
+  dropping unused response factor levels before fitting, and adding a 1-class
+  post-bootstrap short-circuit.
+
+* Preserved the `"ordered"` S3 class for ordered factors (both modelled columns
+  and longitudinal structural indices) across Track B differentially private
+  synthesis (`dp_col_domain()`, `dp_decode_col()`, and
+  `dp_index_as_position()`).
+
+# flexsynth 0.3.2
+
+## Bug Fixes & Edge-Case Hardening
+
+* Enhanced `rel_fk(..., coherent_via = ...)` inside `rel_schema()` to resolve
+  either the intermediate parent table name or its foreign-key column name, and
+  fail fast with an explicit error if an explicit `coherent_via` does not match
+  any empirically consistent transitive Diamond path.
+
+* Enabled Track B linked DP (`synth_linked(..., privacy = dp_control(...))`)
+  when the root `"entity"` table references an immutable `"lookup"` dimension
+  (e.g., `dim_patient -> dim_center`) by promoting lookup-parented entity roots
+  cleanly and preserving lookup key storage types.
+
+* Silenced spurious `Dropped unused factor level(s) in dependent variable`
+  warnings from `ranger::ranger()` inside `forest_fit()` when fitting on
+  subsampled factor targets, while retaining full factor levels on synthetic
+  output.
+
+# flexsynth 0.3.1
+
+## Bug Fixes & Stability Hardening
+
+* Fixed an `rpart` crash (`number of rows of matrices must match`) in `cart_fit()`
+  and `fit_var()` whenever a target column (including 1-level factors or
+  longitudinal missingness indicators that are 100% observed at visit 1 and
+  partially missing at follow-up visits, such as in `survival::pbcseq`) has at
+  most one unique non-missing value. Single-class targets now short-circuit
+  cleanly without invoking classification tree splitting.
+
+* Prevented exponential `2^(k - 1)` split hangs in `rpart` when high-cardinality
+  unordered categorical columns are used as predictors (including cross-table
+  predictors in linked Snowflake/Star/Bridge schemas) by lumping rare tail
+  levels into `.flexsynth_other` inside `prep_predictors()` and mapping unseen
+  levels consistently at `cart_apply()` time.
+
+* Fixed a spurious `invalid factor level, NA generated` warning inside
+  `diagnose()` (`pmse_diagnostics()`) when stacking real and synthetic frames
+  whose factor columns (such as regenerated `factor` unit IDs) carry distinct
+  level sets; temporal columns are also normalised prior to `rbind()`.
+
+# flexsynth 0.3.0
+
+## Star, Fan, Snowflake, Bridge & Diamond Relational Schemas
+
+* New declarative relational schema builder `rel_schema()`, with `rel_fk()`,
+  `rule_sum()`, and `as_rel_schema()` (supporting `dm` coercion when
+  installed). `synth_linked()` now supports 3NF surrogate primary keys,
+  Star `N:1` multi-parent facts with immutable `"lookup"` dimensions and
+  conditional assortative FK co-assignment, Snowflake multi-hop ancestor
+  conditioning, associative `M:N` bridges, and deterministic Diamond
+  foreign-key coherence.
+
+* Fan schema chasm-trap fix (`rel_schema(..., sibling_bridge = "cluster")`):
+  bottom-up per-parent sibling count and cluster summaries preserve
+  cross-sibling correlations and correlated child counts. `rule_sum()`
+  enforces compositional parent-child sum conservation.
+
+* Track B (DP) `synth_linked()` now supports `rel_schema` with 0-sensitivity
+  `"lookup"` dimensions, 3NF surrogate primary keys, and Diamond FK coherence.
+
+## Native Temporal & Chronological Synthesis
+
+* Native zero-conversion support for `Date`, `POSIXct` (preserving `tzone`),
+  `POSIXlt`, `difftime` (preserving `units`), `hms`, and `ITime` across
+  Track A, Track B (DP), `diagnose()`, and `disclosure_risk()`.
+
+* New `temporal_control()` wired into `synth_control()` automatically detects
+  intra-row chronological chains (`admit_date <= proc_date <= discharge_date`),
+  longitudinal monotone waiting times, parent-interval bounds (`[0, 1]`
+  containment), cyclical calendar predictors, and empirical resolution quantum
+  snapping.
+
+* Track B (DP) fail-closed domain enforcement: `Date`/`POSIXct`/`difftime`/`hms`
+  columns are routed through accounted quantile/grid discretisation rather
+  than unaccounted `character` fallback, and unrecognised S3 classes fail
+  closed under `domain = "public"` / `"dp"`.
+
+## Linked-Engine Parity, Methods & Multi-Table Inference
+
+* `synth_linked()` now supports MAR missingness indicators,
+  `count_model = "conditional"` on child tables, auto-smoothing, and
+  table-scoped `rule(..., table = )` constraints.
+
+* `method = "forest"` now accelerates with `ranger` when installed (respecting
+  `_R_CHECK_LIMIT_CORES_` thread caps) with bagged `rpart` fallback; added
+  built-in `"pmm"`, `"logreg"`, `"polyreg"`, and `"poisson"` methods.
+
+* `pool_synth()` and `compare_estimates()` now support `synth_linked_result`,
+  `diagnose()` attaches `cross_table` child-count summaries, and
+  `disclosure_risk()` supports `entity_join = TRUE`.
+
 # flexsynth 0.2.1
 
 ## Statistical and disclosure-risk corrections

@@ -6,10 +6,10 @@
 # preserves it under differential privacy with a first-order Markov model, the
 # DP analogue of Track A's initial-state + lag-1 transition model:
 #
-#   * length histogram   L(len)         — how many rows a person contributes;
-#   * initial-state model (first rows)  — one-way (+ pairwise, for a Chow-Liu
+#   * length histogram   L(len)         -- how many rows a person contributes;
+#   * initial-state model (first rows)  -- one-way (+ pairwise, for a Chow-Liu
 #                                          tree) marginals over the t = 1 row;
-#   * transition matrices P(v_t | v_{t-1}) per time-varying variable — the joint
+#   * transition matrices P(v_t | v_{t-1}) per time-varying variable -- the joint
 #                                          of consecutive within-person values.
 #
 # Sensitivity (person level, at a public row cap `cap`): adding / removing one
@@ -47,7 +47,7 @@ dp_fit_transitions <- function(prev, cur, nbins, add_noise) {
                 factor(cur[[v]],  levels = seq_len(nb)))
     tab <- matrix(as.integer(tt), nb, nb)
     noisy <- pmax(matrix(add_noise(as.vector(tab)), nb, nb), 0)
-    t(apply(noisy, 1L, dp_normalise))        # rows -> P(current | previous)
+    dp_row_normalise(noisy)                 # rows -> P(current | previous)
   })
   stats::setNames(out, vars)
 }
@@ -228,7 +228,7 @@ dp_fit_transition_tensors <- function(codes, nbins, pos, order, cross_parents,
               else apply(A, keep, sum)
       nparent <- prod(dims[keep[-length(keep)]])
       tab <- matrix(as.vector(red), nparent, K)
-      t(apply(tab, 1L, dp_normalise))          # row = parent combo -> P(current|.)
+      dp_row_normalise(tab)                    # row = parent combo -> P(current|.)
     })
     list(depth_tables = depth, own = v, cross = cp, cross_nbins = cross_nb,
          parent = pp, parent_nbins = parent_nb,
@@ -299,7 +299,8 @@ dp_markov_codes_tensor <- function(init_model, tensors, ppos, vars, held,
 dp_index_as_position <- function(template, pos) {
   if (is.factor(template)) {
     lv <- levels(template)
-    factor(lv[pmin(pos, length(lv))], levels = lv)
+    factor(lv[pmin(pos, length(lv))], levels = lv,
+           ordered = is.ordered(template))
   } else if (is.integer(template)) {
     as.integer(pos)
   } else if (is.numeric(template)) {
@@ -332,33 +333,20 @@ synth_dp_longitudinal <- function(data, st, structure, dp, tuning, m, seed) {
       paste(st$vars, collapse = " / "), cap), call. = FALSE)
   }
 
+  # Enforce domain contract on raw columns before row subsetting can strip custom S3 classes.
+  dp_classify_columns(data, vars, dp, allow_char_setunion = TRUE)
+
   # Order so each unit's rows are contiguous and temporal, then prefix-truncate.
   rdat <- data[order_rows(data, st), , drop = FALSE]
   bounded <- dp_truncate_prefix(rdat, id, cap)
   cdata <- bounded$data
 
   # Domain contract (identical to the flat engine): rigorous modes require public
-  # factor levels for categoricals and, in "public" mode, public numeric bounds.
-  is_num  <- vapply(vars, function(v) is.numeric(cdata[[v]]), logical(1))
-  is_char <- vapply(vars, function(v) is.character(cdata[[v]]), logical(1))
-  numeric_vars <- vars[is_num]
-  if (dp$domain %in% c("dp", "public") && any(is_char)) {
-    stop(sprintf(paste0(
-      "DP synthesis with domain = \"%s\" needs a public category set for %s: ",
-      "convert the character column(s) to factors (with their full `levels`), ",
-      "or use domain = \"data\" to read levels from the data (not accounted)."),
-      dp$domain, paste(vars[is_char], collapse = ", ")), call. = FALSE)
-  }
-  has_bound <- vapply(numeric_vars,
-                      function(v) !is.null(dp$bounds[[v]]), logical(1))
-  missing_bound <- numeric_vars[!has_bound]
-  if (dp$domain == "public" && length(missing_bound)) {
-    stop(sprintf(paste0(
-      "domain = \"public\" requires `bounds` for every numeric variable; ",
-      "missing: %s. Supply public ranges, or use the default domain = \"dp\" ",
-      "to estimate them privately."),
-      paste(missing_bound, collapse = ", ")), call. = FALSE)
-  }
+  # factor levels for categoricals (or delta > 0 under domain = "dp" for DP set-union)
+  # and, in "public" mode, public numeric/temporal bounds.
+  cls <- dp_classify_columns(cdata, vars, dp, allow_char_setunion = TRUE)
+  char_vars     <- cls$char_vars
+  missing_bound <- cls$missing_bound
 
   # Declared baseline (subject-invariant) columns are modelled once in the
   # initial state and then held constant within a unit, so they contribute NO
@@ -394,28 +382,50 @@ synth_dp_longitudinal <- function(data, st, structure, dp, tuning, m, seed) {
   total_l1 <- 1 + n_init_marg + nT * (capf - ord)
   sum_sq   <- 1 + n_init_marg + nT * (capf - ord)^2
 
-  # Under domain = "dp", privately estimate numeric bin edges (an accounted
-  # `domain_frac` slice); the remaining budget pays for the histograms above.
+  # Under domain = "dp", privately discover character category sets (DP set-union)
+  # and numeric/temporal bin edges (exponential mechanism) under the shared
+  # `domain_frac` budget slice; the remaining budget pays for the histograms above.
   est_vars <- if (dp$domain == "dp") missing_bound else character(0)
+  cat_vars <- if (dp$domain == "dp") char_vars else character(0)
   est_bounds <- NULL
+  est_levels <- NULL
   marg_frac <- 1
+  dpb <- dp
   domain_info <- list(mode = dp$domain, vars = character(0),
-                      eps_per_query = NA_real_, frac = 0)
+                      eps_per_query = NA_real_, frac = 0, categorical = NULL)
+  if (length(cat_vars) > 0L) {
+    g <- dp$domain_frac
+    C <- length(cat_vars)
+    n_ops <- 2L * length(est_vars) + C
+    eps_cat <- g * dp$epsilon * C / n_ops
+    delta_cat <- if (dp$mechanism == "laplace") dp$delta else g * dp$delta
+    eps_op <- eps_cat / C
+    est_levels <- stats::setNames(
+      lapply(cat_vars, function(v)
+        dp_discover_categories(cdata[[v]], eps_op, delta_cat, C, cap)),
+      cat_vars)
+    dpb$epsilon <- dp$epsilon - eps_cat
+    dpb$delta   <- dp$delta - delta_cat
+    domain_info$categorical <- list(
+      vars = cat_vars, eps_op = eps_op, delta_cat = delta_cat,
+      n_kept = vapply(est_levels, length, integer(1)))
+  }
   if (length(est_vars) > 0L) {
     n_dom <- 2L * length(est_vars)
-    eps_q <- dp_quantile_eps(dp, n_dom, dp$domain_frac)
+    eps_q <- dp_quantile_eps(dpb, n_dom, dp$domain_frac)
     est_bounds <- stats::setNames(
       lapply(est_vars, function(v) dp_estimate_bounds(cdata[[v]], eps_q, cap)),
       est_vars)
     marg_frac <- 1 - dp$domain_frac
-    domain_info <- list(mode = dp$domain, vars = est_vars,
-                        eps_per_query = eps_q, frac = dp$domain_frac)
+    domain_info$vars <- est_vars
+    domain_info$eps_per_query <- eps_q
+    domain_info$frac <- dp$domain_frac
   }
 
-  calib <- dp_make_noise(dp, total_l1, sum_sq, budget_frac = marg_frac)
+  calib <- dp_make_noise(dpb, total_l1, sum_sq, budget_frac = marg_frac)
 
   # Discretise every variable to the shared grid.
-  dom <- dp_build_domain(cdata, vars, dp, est_bounds)
+  dom <- dp_build_domain(cdata, vars, dp, est_bounds, est_levels)
   nbins <- vapply(vars, function(v) dom[[v]]$nbin, integer(1))
   codes <- stats::setNames(
     lapply(vars, function(v) dp_encode(dom[[v]], cdata[[v]])), vars)

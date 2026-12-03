@@ -78,9 +78,10 @@ dp_mst_seeded <- function(W, seeded) {
 # vectors. Orphans (no matching parent, should not occur after capping) map to the
 # first cell.
 dp_parent_ctx_codes <- function(cdata, hierarchy, t, p, parent_dom, parent_vars) {
-  fk <- hierarchy$fk[[t]]
-  pk <- key_string(cdata[[p]], fk)
-  ck <- key_string(cdata[[t]], fk)
+  fk  <- hierarchy$fk[[t]]
+  ppk <- if (!is.null(hierarchy$parent_pk)) hierarchy$parent_pk[[t]] else fk
+  pk  <- key_string(cdata[[p]], ppk)
+  ck  <- key_string(cdata[[t]], fk)
   mi <- match(ck, pk)                                  # parent row per child row
   stats::setNames(lapply(parent_vars, function(u) {
     pc <- dp_encode(parent_dom[[u]], cdata[[p]][[u]])  # code per parent row
@@ -146,7 +147,7 @@ dp_fit_child_cross <- function(child_codes, child_nbins,
   cond <- lapply(edges, function(e) {
     a <- e[1L]; b <- e[2L]                              # b is always a child node
     jt <- if (a < b) joints[[a, b]] else t(joints[[b, a]])  # orient rows = a
-    t(apply(jt, 1L, dp_normalise))                     # P(b | a)
+    dp_row_normalise(jt)                               # P(b | a)
   })
 
   # Child-by-child mutual information (post-processing of the already-measured

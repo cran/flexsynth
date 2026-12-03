@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Star, Fan, Snowflake, and Diamond Relational Schemas</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.69/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Star, Fan, Snowflake, and Diamond Relational Schemas</h1></div>
+</div>
+<div class="body">
+<h2 id="sec:beyond-composite-prefix-trees-rel-schema">Beyond composite prefix trees: <code>rel_schema()</code></h2>
+<p>Real clinical and operational databases frequently use <strong>3NF surrogate primary keys</strong>,
+<strong>Star schemas</strong> (a central fact table referencing multiple entity and fixed vocabulary
+lookup dimensions), <strong>Fan schemas</strong> (one parent hub fanning out to correlated sibling
+child tables or sum-conserving line items), and <strong>Diamond foreign-key DAGs</strong>.
+<code>rel_schema()</code> declares these structures explicitly for <code>synth_linked()</code>.</p>
+<pre><code class="language-r">dim_patient &lt;- data.frame(
+  patient_id = 1:80,
+  peds_flag  = rep(c(TRUE, FALSE), each = 40),
+  age        = c(sample(2:15, 40, TRUE), sample(45:80, 40, TRUE))
+)
+
+dim_icd &lt;- data.frame(
+  icd_code = c(&quot;Q21.0&quot;, &quot;I21.0&quot;),
+  chapter  = c(&quot;peds&quot;, &quot;cardiac&quot;),
+  stringsAsFactors = FALSE
+)
+
+fact_adm &lt;- data.frame(
+  admission_id = 1:80,
+  patient_id   = 1:80,
+  icd_code     = ifelse(dim_patient$peds_flag, &quot;Q21.0&quot;, &quot;I21.0&quot;),
+  admit_date   = as.Date(&quot;2024-01-01&quot;) + sample(0:60, 80, TRUE),
+  total_cost   = round(ifelse(dim_patient$peds_flag,
+                              rnorm(80, 500, 50), rnorm(80, 3000, 300)), 2),
+  stringsAsFactors = FALSE
+)
+
+# Fan-out sibling 1: procedures (with Diamond shortcut FK patient_id)
+procedures &lt;- data.frame(
+  proc_id      = 1:80,
+  admission_id = 1:80,
+  patient_id   = 1:80,
+  kind         = ifelse(dim_patient$peds_flag, &quot;echo&quot;, &quot;PCI&quot;),
+  stringsAsFactors = FALSE
+)
+
+# Fan-out sibling 2: claim_lines conserving fact_adm$total_cost
+claim_lines &lt;- do.call(rbind, lapply(seq_len(nrow(fact_adm)), function(i) {
+  w &lt;- runif(2)
+  cost_parts &lt;- round(fact_adm$total_cost[i] * w / sum(w), 2)
+  cost_parts[2] &lt;- round(fact_adm$total_cost[i] - cost_parts[1], 2)
+  data.frame(admission_id = fact_adm$admission_id[i], line_cost = cost_parts)
+}))
+claim_lines$line_id &lt;- seq_len(nrow(claim_lines))
+
+tabs &lt;- list(
+  dim_patient = dim_patient,
+  dim_icd     = dim_icd,
+  fact_adm    = fact_adm,
+  procedures  = procedures,
+  claim_lines = claim_lines
+)
+</code></pre>
+<h2 id="sec:declaring-star-fan-diamond-sum-conservation">Declaring Star + Fan + Diamond + Sum Conservation</h2>
+<pre><code class="language-r">sch &lt;- rel_schema(
+  tables = tabs,
+  roles = list(
+    dim_patient = &quot;entity&quot;,
+    dim_icd     = &quot;lookup&quot;,
+    fact_adm    = &quot;fact&quot;,
+    procedures  = &quot;fact&quot;,
+    claim_lines = &quot;fact&quot;
+  ),
+  pk = list(
+    dim_patient = &quot;patient_id&quot;,
+    dim_icd     = &quot;icd_code&quot;,
+    fact_adm    = &quot;admission_id&quot;,
+    procedures  = &quot;proc_id&quot;,
+    claim_lines = &quot;line_id&quot;
+  ),
+  fks = list(
+    rel_fk(&quot;fact_adm&quot;,    &quot;patient_id&quot;,   &quot;dim_patient&quot;, &quot;patient_id&quot;, driver = TRUE),
+    rel_fk(&quot;fact_adm&quot;,    &quot;icd_code&quot;,     &quot;dim_icd&quot;,     &quot;icd_code&quot;),
+    rel_fk(&quot;procedures&quot;,  &quot;admission_id&quot;, &quot;fact_adm&quot;,    &quot;admission_id&quot;, driver = TRUE),
+    rel_fk(&quot;procedures&quot;,  &quot;patient_id&quot;,   &quot;dim_patient&quot;, &quot;patient_id&quot;),
+    rel_fk(&quot;claim_lines&quot;, &quot;admission_id&quot;, &quot;fact_adm&quot;,    &quot;admission_id&quot;, driver = TRUE)
+  ),
+  sibling_bridge = &quot;cluster&quot;,
+  sum_rules = list(
+    rule_sum(&quot;fact_adm&quot;, &quot;total_cost&quot;, &quot;claim_lines&quot;, &quot;line_cost&quot;)
+  )
+)
+sch
+</code></pre>
+<pre><code>#&gt; &lt;rel_schema&gt; 5 table(s); sibling_bridge: cluster 
+#&gt;   - dim_patient    pk=(patient_id)  [entity]
+#&gt;   - dim_icd        pk=(icd_code)  [lookup]
+#&gt;   - fact_adm       pk=(admission_id)  [fact] -&gt; dim_patient
+#&gt;   - procedures     pk=(proc_id)  [fact] -&gt; fact_adm
+#&gt;   - claim_lines    pk=(line_id)  [fact] -&gt; fact_adm
+</code></pre>
+<h2 id="sec:joint-synthesis-and-multi-table-pooled-inference">Joint synthesis and multi-table pooled inference</h2>
+<pre><code class="language-r">res &lt;- synth_linked(tabs, schema = sch, m = 3, seed = 1)
+syn1 &lt;- res$syn[[1]]
+
+# Lookup table is untouched; check_linkage verifies all multi-parent FKs
+identical(syn1$dim_icd, dim_icd)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">check_linkage(res$syn[[1]], keys = sch)
+</code></pre>
+<pre><code class="language-plain message">#&gt; Linkage OK: keys unique, no orphan child rows.
+</code></pre>
+<pre><code class="language-r"># Diamond coherence holds by construction
+identical(
+  syn1$procedures$patient_id,
+  syn1$fact_adm$patient_id[match(syn1$procedures$admission_id, syn1$fact_adm$admission_id)]
+)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r"># Pool a joined model across all m synthetic databases
+pool_synth(res, function(tl) {
+  m_df &lt;- merge(tl$dim_patient, tl$fact_adm, by = &quot;patient_id&quot;)
+  lm(total_cost ~ peds_flag, data = m_df)
+})
+</code></pre>
+<pre><code>#&gt; &lt;flexsynth_pool&gt; pooled inference from 3 synthetic dataset(s)
+#&gt;   rule: synthpop   population inference   (n = 80, k = 80)
+#&gt;           term  estimate std.error statistic   p.value  conf.low conf.high
+#&gt;    (Intercept)  3078.285  91.26116    33.731 2.06e-249  2899.417  3257.154
+#&gt;  peds_flagTRUE -2371.846 131.05375   -18.098  3.29e-73 -2628.707 -2114.986
+</code></pre>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

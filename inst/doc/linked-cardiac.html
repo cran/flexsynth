@@ -31,14 +31,20 @@ patients &lt;- data.frame(
 
 adm &lt;- do.call(rbind, lapply(patients$id, function(pid) {
   k &lt;- 1 + rpois(1, 0.6)
+  t0 &lt;- as.Date(&quot;2024-01-01&quot;) + sample(0:120, k, replace = TRUE)
+  los &lt;- 1 + rpois(k, 3)
   data.frame(id = pid, admission_id = seq_len(k),
-             los_days = 1 + rpois(k, 3))
+             admit_date = t0, los_days = los,
+             discharge_date = t0 + los)
 }))
 
 labs &lt;- do.call(rbind, lapply(seq_len(nrow(adm)), function(i) {
   k &lt;- 1 + rpois(1, 2)
+  span &lt;- as.numeric(adm$discharge_date[i] - adm$admit_date[i])
+  off &lt;- sample(0:max(0, span), k, replace = TRUE)
   data.frame(id = adm$id[i], admission_id = adm$admission_id[i],
              lab_number = seq_len(k),
+             lab_date = adm$admit_date[i] + off,
              analyte = sample(c(&quot;troponin&quot;, &quot;LDL&quot;, &quot;creatinine&quot;), k, replace = TRUE),
              value   = round(abs(rnorm(k, 2, 1.5)), 2))
 }))
@@ -47,7 +53,7 @@ tables &lt;- list(patients = patients, admissions = adm, labs = labs)
 vapply(tables, nrow, integer(1))
 </code></pre>
 <pre><code>#&gt;   patients admissions       labs 
-#&gt;         50         80        244 
+#&gt;         50         82        236 
 </code></pre>
 <h2 id="sec:joint-synthesis-with-synth-linked">Joint synthesis with <code>synth_linked()</code></h2>
 <p><code>synth_linked()</code> takes a <code>structures</code> formula per table and the <code>keys</code>, and
@@ -74,8 +80,8 @@ res
 #&gt;   datasets (m) : 1 
 #&gt;   tables       : 3 
 #&gt;     - patients           50 rows  (input 50)  (root)
-#&gt;     - admissions         82 rows  (input 80)  child of patients
-#&gt;     - labs              234 rows  (input 244)  child of admissions
+#&gt;     - admissions         86 rows  (input 82)  child of patients
+#&gt;     - labs              256 rows  (input 236)  child of admissions
 #&gt;   method       : cart 
 #&gt; 
 #&gt; Get the tables with as.list(x)  
@@ -92,8 +98,19 @@ check_linkage(res)
 <pre><code class="language-plain message">#&gt; Linkage OK: keys unique, no orphan child rows.
 </code></pre>
 <pre><code class="language-r"># every synthetic lab points at a real (synthetic) admission — no orphans
-all(paste(syn$labs$id, syn$labs$admission_id) %in%
-    paste(syn$admissions$id, syn$admissions$admission_id))
+adm_idx &lt;- match(paste(syn$labs$id, syn$labs$admission_id),
+                 paste(syn$admissions$id, syn$admissions$admission_id))
+all(!is.na(adm_idx))
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r"># native Date columns keep chronological &amp; parent-interval integrity automatically
+all(syn$admissions$admit_date &lt;= syn$admissions$discharge_date)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">all(syn$labs$lab_date &gt;= syn$admissions$admit_date[adm_idx] &amp;
+    syn$labs$lab_date &lt;= syn$admissions$discharge_date[adm_idx])
 </code></pre>
 <pre><code>#&gt; [1] TRUE
 </code></pre>
@@ -113,56 +130,59 @@ block per table.</p>
 #&gt;  variable        type metric distance
 #&gt;        id     numeric     ks     0.00
 #&gt;       sex categorical    tvd     0.08
-#&gt;       age     numeric     ks     0.10
-#&gt;    smoker     logical    tvd     0.10
-#&gt;   mean distance: 0.0700   worst: age (0.1000)
+#&gt;       age     numeric     ks     0.18
+#&gt;    smoker     logical    tvd     0.04
+#&gt;   mean distance: 0.0750   worst: age (0.1800)
 #&gt; 
 #&gt; Correlation structure (2 numeric vars):
-#&gt;   Frobenius diff: 0.6521   mean |diff|: 0.4611   max |diff|: 0.4611
+#&gt;   Frobenius diff: 0.6370   mean |diff|: 0.4504   max |diff|: 0.4504
 #&gt; 
 #&gt; Categorical association (Cramer's V, 2 vars):
-#&gt;   mean |diff|: 0.0000   max |diff|: 0.0000
+#&gt;   mean |diff|: 0.1625   max |diff|: 0.1625
 #&gt; 
 #&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
-#&gt;   pMSE: 0.00470   expected: 0.00500   ratio: 0.94 (1 = indistinguishable)
+#&gt;   pMSE: 0.00264   expected: 0.00500   ratio: 0.53 (1 = indistinguishable)
 #&gt; 
 #&gt; == admissions ==
 #&gt; &lt;flexsynth_diagnostics&gt;
-#&gt;   rows        : real 80  synthetic 82 
-#&gt;   variables   : 3 
-#&gt; 
-#&gt; Univariate fit (smaller = closer):
-#&gt;      variable    type metric distance
-#&gt;            id numeric     ks   0.0564
-#&gt;  admission_id numeric     ks   0.0152
-#&gt;      los_days numeric     ks   0.0680
-#&gt;   mean distance: 0.0465   worst: los_days (0.0680)
-#&gt; 
-#&gt; Correlation structure (3 numeric vars):
-#&gt;   Frobenius diff: 0.3669   mean |diff|: 0.1243   max |diff|: 0.2419
-#&gt; 
-#&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
-#&gt;   pMSE: 0.00023   expected: 0.00229   ratio: 0.10 (1 = indistinguishable)
-#&gt; 
-#&gt; == labs ==
-#&gt; &lt;flexsynth_diagnostics&gt;
-#&gt;   rows        : real 244  synthetic 234 
+#&gt;   rows        : real 82  synthetic 86 
 #&gt;   variables   : 5 
 #&gt; 
 #&gt; Univariate fit (smaller = closer):
-#&gt;      variable        type metric distance
-#&gt;            id     numeric     ks   0.0711
-#&gt;  admission_id     numeric     ks   0.0450
-#&gt;    lab_number     numeric     ks   0.0345
-#&gt;       analyte categorical    tvd   0.0879
-#&gt;         value     numeric     ks   0.0894
-#&gt;   mean distance: 0.0656   worst: value (0.0894)
+#&gt;        variable     type metric distance
+#&gt;              id  numeric     ks   0.0729
+#&gt;    admission_id  numeric     ks   0.0332
+#&gt;      admit_date temporal     ks   0.0522
+#&gt;        los_days  numeric     ks   0.0871
+#&gt;  discharge_date temporal     ks   0.0644
+#&gt;   mean distance: 0.0619   worst: los_days (0.0871)
 #&gt; 
-#&gt; Correlation structure (4 numeric vars):
-#&gt;   Frobenius diff: 0.1646   mean |diff|: 0.0359   max |diff|: 0.1019
+#&gt; Correlation structure (5 numeric vars):
+#&gt;   Frobenius diff: 0.3451   mean |diff|: 0.0702   max |diff|: 0.1236
 #&gt; 
 #&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
-#&gt;   pMSE: 0.00348   expected: 0.00160   ratio: 2.17 (1 = indistinguishable)
+#&gt;   pMSE: 0.00461   expected: 0.00363   ratio: 1.27 (1 = indistinguishable)
+#&gt; 
+#&gt; == labs ==
+#&gt; &lt;flexsynth_diagnostics&gt;
+#&gt;   rows        : real 236  synthetic 256 
+#&gt;   variables   : 6 
+#&gt; 
+#&gt; Univariate fit (smaller = closer):
+#&gt;      variable        type metric distance
+#&gt;            id     numeric     ks   0.0867
+#&gt;  admission_id     numeric     ks   0.0452
+#&gt;    lab_number     numeric     ks   0.0448
+#&gt;      lab_date    temporal     ks   0.0636
+#&gt;       analyte categorical    tvd   0.0405
+#&gt;         value     numeric     ks   0.0584
+#&gt;   mean distance: 0.0565   worst: id (0.0867)
+#&gt; 
+#&gt; Correlation structure (5 numeric vars):
+#&gt;   Frobenius diff: 0.6055   mean |diff|: 0.1042   max |diff|: 0.2796
+#&gt; 
+#&gt; Propensity utility (pMSE, logistic; descriptive, in-sample):
+#&gt;   pMSE: 0.00204   expected: 0.00170   ratio: 1.20 (1 = indistinguishable)
 #&gt; 
 </code></pre>
 <p><code>disclosure_risk()</code> is most meaningful per table with the genuinely identifying
@@ -176,11 +196,11 @@ columns named (excluding surrogate keys such as <code>id</code>, which are regen
 #&gt; 
 #&gt; Replicated uniques (identity risk):
 #&gt;   real sample-uniques : 33
-#&gt;   reproduced in syn   : 19  (57.58% of uniques, 38.00% of real rows)
-#&gt;   syn rows copying a real row: 37  (74.00% of syn)
+#&gt;   reproduced in syn   : 0  (0.00% of uniques, 0.00% of real rows)
+#&gt;   syn rows copying a real row: 0  (0.00% of syn)
 #&gt; 
 #&gt; Distance to closest record (Gower, 0 = exact copy):
-#&gt;   syn-&gt;real  : median 0.0000   5th pct 0.0000   exact copies 74.00%
+#&gt;   syn-&gt;real  : median 0.0065   5th pct 0.0008   exact copies 0.00%
 #&gt;   real-&gt;real : median 0.0081   (baseline)
 #&gt;   median syn distance is smaller than the real-neighbour baseline
 #&gt;   descriptive only: inspect lower-tail distances and exact copies; this is not a safety guarantee
